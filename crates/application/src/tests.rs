@@ -351,3 +351,56 @@ fn clear_refuses_while_a_session_run_is_pending() {
     e.clear_history().unwrap();
     assert!(e.history().unwrap().is_empty());
 }
+
+#[test]
+fn change_and_session_history_caps() {
+    let (mut engine, mut p, _temp) = setup();
+    let change = p.draft("mouse.speed", "user", json!(7));
+    let many = vec![change; domain::MAX_CHANGES + 1];
+    assert!(
+        engine
+            .apply(&mut p, &many, "test", None, None, false)
+            .unwrap_err()
+            .starts_with("2:")
+    );
+    engine.set_retention(0).unwrap();
+    let guard = engine.store.lock().unwrap();
+    for i in 0..domain::MAX_SESSION_RUNS + 5 {
+        let run = Run {
+            id: format!("r{i}"),
+            time: i as u64,
+            source: "test".into(),
+            profile: None,
+            undo_of: None,
+            items: Vec::new(),
+            status: "failed".into(),
+        };
+        engine.record(&guard, &run, 0).unwrap();
+    }
+    drop(guard);
+    assert_eq!(engine.history().unwrap().len(), domain::MAX_SESSION_RUNS);
+}
+
+#[test]
+fn same_value_retention_clears_other_process_session() {
+    let temp = tempdir().unwrap();
+    let mut a = Engine::open_at(temp.path()).unwrap();
+    let mut b = Engine::open_at(temp.path()).unwrap();
+    a.set_retention(0).unwrap();
+    b.refresh_epoch().unwrap();
+    let guard = b.store.lock().unwrap();
+    let run = Run {
+        id: "session-only".into(),
+        time: 1,
+        source: "test".into(),
+        profile: None,
+        undo_of: None,
+        items: Vec::new(),
+        status: "failed".into(),
+    };
+    b.record(&guard, &run, 0).unwrap();
+    drop(guard);
+    assert_eq!(b.history().unwrap().len(), 1);
+    a.set_retention(0).unwrap(); // same value: epoch must still move
+    assert!(b.history().unwrap().is_empty());
+}

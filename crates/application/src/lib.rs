@@ -2,8 +2,9 @@
 //! Provider calls are never made while an SQLite transaction is open.
 #![forbid(unsafe_code)]
 use domain::{
-    DraftChange, ObservedValue, Profile, Run, RunItem, SettingsProvider, is_portable,
-    needs_confirmation, order, validate, validate_target, validate_write,
+    DraftChange, MAX_CHANGES, MAX_LABEL_CHARS, MAX_PROFILE_NAME_CHARS, MAX_SESSION_RUNS,
+    ObservedValue, Profile, Run, RunItem, SettingsProvider, is_portable, needs_confirmation, order,
+    validate, validate_target, validate_write,
 };
 use serde_json::Value;
 use std::{
@@ -75,6 +76,10 @@ impl Engine {
     pub fn profiles(&self) -> Result<Vec<Profile>, String> {
         self.store.profiles()
     }
+    /// (corrupt profiles, corrupt history entries) isolated by storage.
+    pub fn corrupt_rows(&self) -> Result<(usize, usize), String> {
+        self.store.corrupt_rows()
+    }
     pub fn save_profile(&mut self, old: Option<&str>, profile: &Profile) -> Result<(), String> {
         self.store.save_profile(old, profile)
     }
@@ -145,7 +150,17 @@ impl Engine {
             if let Some(existing) = self.session.iter_mut().find(|item| item.id == run.id) {
                 *existing = run.clone();
             } else {
-                self.session.insert(0, run.clone())
+                self.session.insert(0, run.clone());
+                // Session history is bounded like stored history; never
+                // drop a pending journal to make room.
+                while self.session.len() > MAX_SESSION_RUNS {
+                    match self.session.iter().rposition(|r| r.status != "pending") {
+                        Some(i) => {
+                            self.session.remove(i);
+                        }
+                        None => break,
+                    }
+                }
             }
             Ok(())
         } else {
@@ -275,6 +290,15 @@ impl Engine {
         undo_of: Option<&str>,
         confirmed: bool,
     ) -> Result<Run, String> {
+        if changes.len() > MAX_CHANGES {
+            return Err("2: Too many changes in one review.".into());
+        }
+        if source.chars().count() > MAX_LABEL_CHARS
+            || profile.is_some_and(|p| p.chars().count() > MAX_PROFILE_NAME_CHARS)
+            || undo_of.is_some_and(|u| u.chars().count() > MAX_LABEL_CHARS)
+        {
+            return Err("2: Invalid change label.".into());
+        }
         let lock = self.store.lock()?;
         self.refresh_epoch()?;
         let retention = self.retention()?;

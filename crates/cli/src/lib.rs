@@ -91,6 +91,16 @@ enum ProfileCommand {
 
 type Result<T> = std::result::Result<T, String>;
 
+fn warn_corrupt(engine: &Engine) {
+    if let Ok((profiles, runs)) = engine.corrupt_rows()
+        && profiles + runs > 0
+    {
+        eprintln!(
+            "Warning: {profiles} damaged profile(s) and {runs} damaged history entr(ies) were skipped, not deleted."
+        );
+    }
+}
+
 fn control_catalog(fa: bool) -> Vec<Value> {
     catalog::entries().iter().filter(|e|e.kind=="direct").map(|e|{
         let input=if e.id=="mouse.lines" {
@@ -502,11 +512,17 @@ fn dispatch(
                 return Err("2: Select a readable setting.".into());
             }
         }
-        Command::History => show(as_json, json!(Engine::open()?.history()?))?,
+        Command::History => {
+            let engine = Engine::open()?;
+            warn_corrupt(&engine);
+            show(as_json, json!(engine.history()?))?
+        }
         Command::Profile {
             command: ProfileCommand::List,
         } => {
-            let profiles = Engine::open()?.profiles()?;
+            let engine = Engine::open()?;
+            warn_corrupt(&engine);
+            let profiles = engine.profiles()?;
             let mut names: Vec<_> = profiles
                 .iter()
                 .map(|p| json!({"name":p.name,"count":p.settings.len(),"template":false}))

@@ -2,14 +2,21 @@
 //! file lock that protects provider writes. Read-only clients can still inspect history.
 pub mod portable;
 mod sqlite;
-use domain::{Profile, Run, normalize, validate_profile};
+use domain::{Profile, Run, normalize, validate_profile, validate_run};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sqlite::Db;
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
+
+/// kv values share the portable-import ceiling; keys are short identifiers.
+const MAX_KV_KEY_CHARS: usize = 128;
+const MAX_KV_VALUE_BYTES: usize = 256 * 1024;
+const MAX_PROFILES: usize = 256;
 
 pub struct Store {
     db: Db,
@@ -44,7 +51,7 @@ impl Store {
         db.execute("PRAGMA secure_delete = ON", &[])?;
         db.execute("PRAGMA synchronous = FULL", &[])?;
         if db.query("PRAGMA user_version", &[])? == ["0"] {
-            let _guard = store.lock()?;
+            let _guard = store.lock_wait()?;
             if db.query("PRAGMA user_version", &[])? == ["0"] {
                 // v1 only initializes empty databases. Never migrate unknown data
                 // in place. Future schema upgrades must back up the old DB first.
@@ -92,6 +99,26 @@ impl Store {
         Ok(WriteGuard(file))
     }
 
+    /// Bounded wait for first-run initialization: a second process started
+    /// at the same time should wait for the schema to appear instead of
+    /// failing, but never hang forever on a stuck holder.
+    fn lock_wait(&self) -> Result<WriteGuard, String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.lock() {
+                Ok(guard) => return Ok(guard),
+                Err(e) if e.starts_with("4:") && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => {
+                    return Err(
+                        "4: Another copy is still initializing. Try again in a moment.".into(),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn get(&self, key: &str) -> Result<Option<Value>, String> {
         self.db
             .query("SELECT body FROM kv WHERE key=?1", &[key])?
@@ -101,22 +128,68 @@ impl Store {
             .transpose()
     }
     pub fn put(&self, key: &str, value: &Value) -> Result<(), String> {
+        if key.is_empty()
+            || key.chars().count() > MAX_KV_KEY_CHARS
+            || key.chars().any(char::is_control)
+        {
+            return Err("2: Invalid local data key.".into());
+        }
+        let body = encode(value)?;
+        if body.len() > MAX_KV_VALUE_BYTES {
+            return Err("2: Local data value is too large.".into());
+        }
         let _guard = self.lock()?;
-        self.db.execute(
-            "INSERT OR REPLACE INTO kv VALUES(?1,?2)",
-            &[key, &encode(value)?],
-        )
-    }
-    pub fn profiles(&self) -> Result<Vec<Profile>, String> {
         self.db
+            .execute("INSERT OR REPLACE INTO kv VALUES(?1,?2)", &[key, &body])
+    }
+    /// One corrupt row must not hide every good profile. Corrupt rows are
+    /// skipped here and counted by corrupt_rows() so callers can warn;
+    /// they are never silently rewritten or deleted.
+    pub fn profiles(&self) -> Result<Vec<Profile>, String> {
+        Ok(self.scan_profiles()?.0)
+    }
+    fn scan_profiles(&self) -> Result<(Vec<Profile>, usize), String> {
+        let mut good = Vec::new();
+        let mut corrupt = 0;
+        for row in self
+            .db
             .query("SELECT body FROM profiles ORDER BY key", &[])?
-            .into_iter()
-            .map(|r| {
-                let profile = decode(r)?;
-                validate_profile(&profile, false)?;
-                Ok(profile)
-            })
-            .collect()
+        {
+            match decode::<Profile>(row).and_then(|p| validate_profile(&p, false).map(|()| p)) {
+                Ok(profile) => good.push(profile),
+                Err(_) => corrupt += 1,
+            }
+        }
+        Ok((good, corrupt))
+    }
+    fn scan_history(&self) -> Result<(Vec<Run>, usize), String> {
+        let mut good = Vec::new();
+        let mut corrupt = 0;
+        for row in self
+            .db
+            .query("SELECT body FROM runs ORDER BY seq DESC", &[])?
+        {
+            match decode::<Run>(row).and_then(|r| validate_run(&r).map(|()| r)) {
+                Ok(run) => good.push(run),
+                Err(_) => corrupt += 1,
+            }
+        }
+        Ok((good, corrupt))
+    }
+    /// (corrupt profiles, corrupt history entries) currently isolated.
+    pub fn corrupt_rows(&self) -> Result<(usize, usize), String> {
+        Ok((self.scan_profiles()?.1, self.scan_history()?.1))
+    }
+    fn pending_exists(&self) -> Result<bool, String> {
+        // Raw status read: even a semantically corrupt pending journal is
+        // still the only recovery record and must block destructive ops.
+        Ok(self
+            .db
+            .query("SELECT body FROM runs", &[])?
+            .iter()
+            .any(|body| {
+                serde_json::from_str::<Value>(body).is_ok_and(|run| run["status"] == "pending")
+            }))
     }
     pub fn profile(&self, name: &str) -> Result<Profile, String> {
         let value = self
@@ -151,6 +224,15 @@ impl Store {
             {
                 return Err("2: A profile with this name already exists.".into());
             }
+            let count = self.db.query("SELECT COUNT(*) FROM profiles", &[])?;
+            if count
+                .first()
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0)
+                >= MAX_PROFILES
+            {
+                return Err("2: Too many profiles.".into());
+            }
             self.db.execute(
                 "INSERT INTO profiles VALUES(?1,?2)",
                 &[&key, &encode(&profile)?],
@@ -172,17 +254,14 @@ impl Store {
         portable::write(&self.profile(name)?, path, overwrite)
     }
     pub fn history(&self) -> Result<Vec<Run>, String> {
-        self.db
-            .query("SELECT body FROM runs ORDER BY seq DESC", &[])?
-            .into_iter()
-            .map(decode)
-            .collect()
+        Ok(self.scan_history()?.0)
     }
     /// Rewriting a run updates it in place. Keep insert order even across clock changes.
     pub fn record(&self, _guard: &WriteGuard, run: &Run, retention: usize) -> Result<(), String> {
         if retention == 0 {
             return Err("History is disabled.".into());
         }
+        validate_run(run)?;
         self.db.transaction(||{
             self.db.execute("INSERT INTO runs (id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",&[&run.id,&encode(run)?])?;
             if run.status!="pending" {self.trim(retention)?}
@@ -217,12 +296,15 @@ impl Store {
             return Err("2: Select 0, 10, 30, or 100 runs.".into());
         }
         let _guard = self.lock()?;
-        if self.history()?.iter().any(|r| r.status == "pending") {
+        if self.pending_exists()? {
             return Err("4: Review interrupted changes before changing history retention.".into());
         }
         self.db.transaction(|| {
+            // Always bump the epoch, even for the same value: re-selecting
+            // retention is how a user invalidates session-only history held
+            // by other processes, which only observe the epoch.
             self.db.execute(
-                "UPDATE policy SET retention=?1,epoch=epoch+1 WHERE retention!=?1",
+                "UPDATE policy SET retention=?1,epoch=epoch+1",
                 &[&count.to_string()],
             )?;
             self.trim(count)
@@ -233,14 +315,7 @@ impl Store {
         // A pending run is the only recovery/undo journal for an interrupted
         // apply; refuse to destroy it, as set_retention does. Read the raw
         // status so a damaged row cannot block clearing damaged history.
-        let pending = self
-            .db
-            .query("SELECT body FROM runs", &[])?
-            .iter()
-            .any(|body| {
-                serde_json::from_str::<Value>(body).is_ok_and(|run| run["status"] == "pending")
-            });
-        if pending {
+        if self.pending_exists()? {
             return Err("4: Review interrupted changes before clearing history.".into());
         }
         self.db.transaction(|| {
@@ -284,6 +359,68 @@ mod tests {
         assert_eq!(a.profiles().unwrap().len(), 1);
     }
     #[test]
+    fn corrupt_rows_are_isolated_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .save_profile(
+                None,
+                &Profile {
+                    name: "Good".into(),
+                    settings: Vec::new(),
+                },
+            )
+            .unwrap();
+        store
+            .db
+            .execute("INSERT INTO profiles VALUES('bad','not json')", &[])
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO runs (id,body) VALUES('bad','{\"id\":\"x\"}')",
+                &[],
+            )
+            .unwrap();
+        // Semantically invalid: verified status with no items.
+        store.db.execute("INSERT INTO runs (id,body) VALUES('bad2','{\"id\":\"y\",\"time\":1,\"source\":\"t\",\"profile\":null,\"undo_of\":null,\"items\":[],\"status\":\"verified\"}')", &[]).unwrap();
+        assert_eq!(store.profiles().unwrap().len(), 1);
+        assert!(store.history().unwrap().is_empty());
+        assert_eq!(store.corrupt_rows().unwrap(), (1, 2));
+    }
+    #[test]
+    fn kv_caps_and_same_value_retention_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(
+            store
+                .put(&"k".repeat(MAX_KV_KEY_CHARS + 1), &json!(1))
+                .is_err()
+        );
+        assert!(
+            store
+                .put("big", &json!("x".repeat(MAX_KV_VALUE_BYTES)))
+                .is_err()
+        );
+        let before = store.epoch().unwrap();
+        store.set_retention(30).unwrap(); // same as default
+        assert_eq!(store.epoch().unwrap(), before + 1);
+    }
+    #[test]
+    fn lock_wait_waits_for_holder_then_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Store::open(dir.path()).unwrap();
+        let b = Store::open(dir.path()).unwrap();
+        let guard = a.lock().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(guard);
+        });
+        let waited = b.lock_wait().unwrap();
+        drop(waited);
+        releaser.join().unwrap();
+    }
+    #[test]
     fn corrupted_database_is_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.sqlite3");
@@ -311,7 +448,7 @@ mod tests {
         assert!(store.clear(false).unwrap_err().starts_with("4:"));
         assert!(store.clear(true).unwrap_err().starts_with("4:"));
         assert_eq!(store.history().unwrap().len(), 1);
-        run.status = "partial".into();
+        run.status = "failed".into();
         let guard = store.lock().unwrap();
         store.record(&guard, &run, 30).unwrap();
         drop(guard);

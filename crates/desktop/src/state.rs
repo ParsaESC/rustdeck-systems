@@ -845,6 +845,18 @@ impl App {
         }
         // The warning rides on this response only; it is not stored in the
         // notice, so a later successful refresh does not repeat it.
+        let corrupt = self.engine.corrupt_rows().unwrap_or((0, 0));
+        let corrupt_warning = (corrupt.0 + corrupt.1 > 0).then(|| {
+            format!(
+                "{} ({} / {})",
+                self.t(
+                    "Some saved profiles or history entries are damaged and were skipped; the rest loaded normally. They were not deleted.",
+                    "برخی پروفایل‌ها یا تاریخچه‌های ذخیره‌شده آسیب دیده‌اند و رد شدند؛ بقیه عادی بارگذاری شدند. حذف نشده‌اند.",
+                ),
+                corrupt.0,
+                corrupt.1
+            )
+        });
         let warning = if result.is_ok() {
             reload_error.as_ref().map(|e| {
                 format!(
@@ -858,6 +870,10 @@ impl App {
             })
         } else {
             None
+        };
+        let warning = match (warning, corrupt_warning) {
+            (Some(a), Some(b)) => Some(with_warning(&a, &b)),
+            (a, b) => a.or(b),
         };
         let mut view = self.view();
         if let Some(warning) = warning {

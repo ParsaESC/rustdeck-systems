@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Domain-boundary size caps. Import already limits profile files to
+/// 256 KiB; these keep every other entry point (GUI, CLI, stored rows)
+/// inside the same order of magnitude instead of trusting callers.
+pub const MAX_PROFILE_NAME_CHARS: usize = 120;
+pub const MAX_PROFILE_SETTINGS: usize = 512;
+pub const MAX_CHANGES: usize = 512;
+pub const MAX_RUN_ITEMS: usize = 512;
+pub const MAX_SESSION_RUNS: usize = 100;
+pub const MAX_TARGET_CHARS: usize = 512;
+pub const MAX_LABEL_CHARS: usize = 256;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Setting {
@@ -42,8 +53,13 @@ impl ObservedValue {
         }
         validate(id, &self.value)?;
         if id == "audio.volume" {
-            if !self.raw.is_f64() || !self.raw.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)) {
-                return Err("3: Missing raw audio reading.".into());
+            let raw = self.raw.as_f64().filter(|v| (0.0..=1.0).contains(v));
+            match raw {
+                // Display percent must be the rounded raw scalar; a pair
+                // that disagrees would undo to a different volume than shown.
+                Some(raw) if self.value == json!((raw * 100.0).round() as u32) => {}
+                Some(_) => return Err("3: Inconsistent audio reading.".into()),
+                None => return Err("3: Missing raw audio reading.".into()),
             }
         } else if self.raw != self.value {
             return Err("3: Inconsistent setting reading.".into());
@@ -103,6 +119,78 @@ impl Run {
         }
         .into();
     }
+}
+
+/// Semantic invariants for a decoded run. Storage treats a failure as a
+/// corrupt row to isolate, never as data to act on or overwrite blindly.
+pub fn validate_run(run: &Run) -> Result<(), String> {
+    let bad = |m: &str| Err(format!("Invalid history entry: {m}"));
+    if run.id.is_empty() || run.id.chars().count() > MAX_LABEL_CHARS {
+        return bad("missing id");
+    }
+    if run.source.chars().count() > MAX_LABEL_CHARS
+        || run
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.chars().count() > MAX_PROFILE_NAME_CHARS)
+        || run
+            .undo_of
+            .as_ref()
+            .is_some_and(|u| u.is_empty() || u.chars().count() > MAX_LABEL_CHARS)
+    {
+        return bad("label too long");
+    }
+    if run.items.len() > MAX_RUN_ITEMS {
+        return bad("too many items");
+    }
+    if !matches!(
+        run.status.as_str(),
+        "pending" | "verified" | "partial" | "uncertain" | "failed"
+    ) {
+        return bad("unknown status");
+    }
+    for item in &run.items {
+        if !matches!(
+            item.status.as_str(),
+            "pending" | "verified" | "uncertain" | "failed" | "skipped"
+        ) {
+            return bad("unknown item status");
+        }
+        item.before
+            .check(&item.before.id, &item.before.target)
+            .map_err(|_| "Invalid history entry: bad reading".to_string())?;
+        validate_target(&item.before.id, &item.before.target, false)
+            .map_err(|_| "Invalid history entry: bad target".to_string())?;
+        validate_write(&item.before.id, &item.requested)
+            .map_err(|_| "Invalid history entry: bad requested value".to_string())?;
+        if let Some(v) = &item.verified {
+            v.check(&item.before.id, &item.before.target)
+                .map_err(|_| "Invalid history entry: bad verified reading".to_string())?;
+        }
+        if item.status == "verified" && item.verified.is_none() {
+            return bad("verified without a reading");
+        }
+        if item
+            .error
+            .as_ref()
+            .is_some_and(|e| e.chars().count() > 4096)
+        {
+            return bad("error too long");
+        }
+    }
+    // Run status must agree with item statuses, except pending (journal
+    // written before outcomes exist) which may hold any prefix state.
+    if run.status != "pending" {
+        let mut probe = run.clone();
+        probe.finish();
+        if probe.status != run.status {
+            return bad("status does not match items");
+        }
+        if run.items.iter().any(|i| i.status == "pending") {
+            return bad("finished run with pending item");
+        }
+    }
+    Ok(())
 }
 
 pub trait SettingsProvider {
@@ -261,6 +349,9 @@ pub fn is_portable(target: &str) -> bool {
 }
 
 pub fn validate_target(id: &str, target: &str, portable_only: bool) -> Result<(), String> {
+    if target.chars().count() > MAX_TARGET_CHARS {
+        return Err("2: Invalid setting target.".into());
+    }
     if id.starts_with("audio.") {
         if is_portable(target)
             || (!portable_only
@@ -278,8 +369,14 @@ pub fn validate_target(id: &str, target: &str, portable_only: bool) -> Result<()
 }
 
 pub fn validate_profile(profile: &Profile, portable_only: bool) -> Result<(), String> {
-    if profile.name.chars().any(char::is_control) || normalize(&profile.name).is_empty() {
+    if profile.name.chars().any(char::is_control)
+        || normalize(&profile.name).is_empty()
+        || profile.name.chars().count() > MAX_PROFILE_NAME_CHARS
+    {
         return Err("2: Enter a valid profile name.".into());
+    }
+    if profile.settings.len() > MAX_PROFILE_SETTINGS {
+        return Err("2: Profile has too many settings.".into());
     }
     let mut keys = BTreeSet::new();
     for setting in &profile.settings {
@@ -412,6 +509,79 @@ mod tests {
             assert!(!is_portable(bad))
         }
         assert!(is_portable("output:12"));
+    }
+    #[test]
+    fn audio_raw_and_display_must_agree() {
+        let mut obs = ObservedValue {
+            id: "audio.volume".into(),
+            target: "output:1".into(),
+            value: json!(50),
+            raw: json!(0.5),
+            time: 1,
+        };
+        assert!(obs.check("audio.volume", "output:1").is_ok());
+        obs.value = json!(51);
+        assert!(obs.check("audio.volume", "output:1").is_err());
+        obs.value = json!(50);
+        obs.raw = json!(0.504);
+        assert!(obs.check("audio.volume", "output:1").is_ok());
+        obs.raw = json!(0.506);
+        assert!(obs.check("audio.volume", "output:1").is_err());
+    }
+    #[test]
+    fn profile_caps_are_enforced() {
+        let mut profile = Profile {
+            name: "x".repeat(MAX_PROFILE_NAME_CHARS + 1),
+            settings: Vec::new(),
+        };
+        assert!(validate_profile(&profile, false).is_err());
+        profile.name = "ok".into();
+        profile.settings = (0..=MAX_PROFILE_SETTINGS)
+            .map(|i| Setting {
+                id: "audio.volume".into(),
+                target: format!("output:{}", i + 1),
+                value: json!(1),
+            })
+            .collect();
+        assert!(validate_profile(&profile, false).is_err());
+        profile.settings.truncate(MAX_PROFILE_SETTINGS);
+        assert!(validate_profile(&profile, false).is_ok());
+    }
+    #[test]
+    fn run_semantics_are_validated() {
+        let item = RunItem {
+            before: ObservedValue {
+                id: "mouse.speed".into(),
+                target: "user".into(),
+                value: json!(10),
+                raw: json!(10),
+                time: 1,
+            },
+            requested: json!(7),
+            verified: None,
+            status: "verified".into(),
+            error: None,
+        };
+        let mut run = Run {
+            id: "r1".into(),
+            time: 1,
+            source: "test".into(),
+            profile: None,
+            undo_of: None,
+            items: vec![item],
+            status: "verified".into(),
+        };
+        assert!(validate_run(&run).is_err()); // verified without reading
+        run.items[0].verified = Some(ObservedValue {
+            value: json!(7),
+            raw: json!(7),
+            ..run.items[0].before.clone()
+        });
+        assert!(validate_run(&run).is_ok());
+        run.status = "failed".into();
+        assert!(validate_run(&run).is_err()); // status/items mismatch
+        run.status = "bogus".into();
+        assert!(validate_run(&run).is_err());
     }
     #[test]
     fn merge_keeps_baseline_and_removes_noop() {
