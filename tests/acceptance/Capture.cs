@@ -10,9 +10,11 @@ namespace RustDeck {
 public partial class View {
  void Capture(string name){
   root.UpdateLayout();
+  if(root.ActualWidth<=0||root.ActualHeight<=0)throw new Exception("Capture "+name+" has no layout size");
   var target=new RenderTargetBitmap((int)root.ActualWidth,(int)root.ActualHeight,96,96,PixelFormats.Pbgra32);
   target.Render(root);var png=new PngBitmapEncoder();png.Frames.Add(BitmapFrame.Create(target));
   using(var output=File.Create(name+".png"))png.Save(output);
+  if(new FileInfo(name+".png").Length<=0)throw new Exception("Capture "+name+" is empty");
  }
  void Smoke(){
   var tests=new Queue<Action>();ShowActivated=false;ShowInTaskbar=false;

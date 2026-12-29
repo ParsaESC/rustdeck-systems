@@ -10,11 +10,19 @@ on:
 permissions:
   contents: read
 
+# A branch push and its pull request share one group (head_ref on PRs, the
+# branch name on pushes), so the duplicate run is cancelled instead of both
+# burning a Windows runner. Tag runs are never cancelled.
+concurrency:
+  group: windows-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   verify:
     # Pinned image: windows-latest floats and can change the preinstalled
     # MinGW/.NET layout this job depends on without a code change.
     runs-on: windows-2022
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
@@ -44,9 +52,22 @@ jobs:
           windres --version
           if ($LASTEXITCODE -ne 0) { throw 'GNU windres is required.' }
           rustc --version --verbose
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-gnu-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: windows-gnu-
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The ignored tests are read-only Windows smoke tests (Core Audio
+      # subscription, adapter/graphics probes). They run here, on a real
+      # Windows desktop session, instead of never running anywhere.
+      - name: Run ignored Windows tests
+        run: cargo test --workspace --locked -- --ignored
       - run: ./packaging/package.ps1
       - name: Read package version
         id: version
@@ -60,8 +81,49 @@ jobs:
           $zip = Get-Item "dist/RustDeck-Systems-${{ steps.version.outputs.version }}-portable-x64.zip"
           $testDir = Join-Path $env:RUNNER_TEMP 'RustDeck Systems'
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $testDir
-          $hits = & (Join-Path $testDir 'rustdeck.com') search 'mouse speed' --json | ConvertFrom-Json
+          $hits = & (Join-Path $testDir "RustDeck-Systems-${{ steps.version.outputs.version }}/rustdeck.com") search 'mouse speed' --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $hits[0].id -ne 'mouse.speed') { throw 'Catalog smoke test failed.' }
+      # Verifies add-on, theme and portable ZIP layouts/digests and launches
+      # the packaged GUI in isolated host/shortcut/uninstall modes.
+      - name: Verify packages with test-addon
+        run: ./packaging/test-addon.ps1
+      # Full acceptance harness against the release build. The window is
+      # off-screen; the runner's interactive session hosts WPF.
+      - name: Run acceptance harness
+        run: ./tests/acceptance/capture.ps1
+      - name: Launch GUI from the portable ZIP
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $zip = Get-Item "dist/RustDeck-Systems-$version-portable-x64.zip"
+          $testDir = Join-Path $env:RUNNER_TEMP 'RustDeck portable launch'
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $testDir
+          $appDir = Join-Path $testDir "RustDeck-Systems-$version"
+          $local = Join-Path $testDir 'localappdata'
+          [void](New-Item -ItemType Directory -Path $local)
+          $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $appDir 'rustdeck.exe'))
+          $start.UseShellExecute = $false
+          $start.WorkingDirectory = $appDir
+          $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+          $start.Environment['LOCALAPPDATA'] = $local
+          $start.Environment['APPDATA'] = $local
+          $process = [Diagnostics.Process]::Start($start)
+          try {
+            $limit = [DateTime]::UtcNow.AddSeconds(30)
+            $db = Join-Path $local 'ControlSurface/v1/data.sqlite3'
+            do {
+              Start-Sleep -Milliseconds 200
+              $process.Refresh()
+              if ($process.HasExited) { throw "Portable GUI exited early with $($process.ExitCode)." }
+            } until (($process.MainWindowTitle -eq 'RustDeck Systems' -and (Test-Path -LiteralPath $db)) -or [DateTime]::UtcNow -gt $limit)
+            if ($process.MainWindowTitle -ne 'RustDeck Systems' -or !(Test-Path -LiteralPath $db)) {
+              throw 'Portable GUI window or isolated database did not initialize.'
+            }
+            if (-not $process.CloseMainWindow()) { throw 'Portable GUI has no closable main window.' }
+            if (!$process.WaitForExit(15000) -or $process.ExitCode -ne 0) { throw 'Portable GUI did not shut down cleanly.' }
+          } finally {
+            if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }
+            $process.Dispose()
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rustdeck-windows-x64
@@ -76,6 +138,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: verify
     runs-on: windows-2022
+    timeout-minutes: 15
     permissions:
       contents: write
       # Only this job may mint the OIDC token used for build provenance.
@@ -86,9 +149,44 @@ jobs:
         with:
           name: rustdeck-windows-x64
           path: dist
+      - name: Verify every ZIP and checksum before attesting
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Expected a semantic version tag.' }
+          $version = $Matches[1]
+          $expected = [ordered]@{
+            "rustdeck-$version-x64.zip" = 'rustdeck.exe'
+            "RustDeck-Systems-$version-portable-x64.zip" = "RustDeck-Systems-$version/rustdeck.exe"
+            "RustDeck-Theme-$version.zip" = 'theme.toml'
+          }
+          $sums = @{}
+          foreach ($line in Get-Content -LiteralPath dist/SHA256SUMS.txt) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Malformed SHA256SUMS line: $line" }
+            $sums[$Matches[2]] = $Matches[1]
+          }
+          if ($sums.Count -ne $expected.Count) { throw 'SHA256SUMS must list exactly the three release ZIPs.' }
+          foreach ($name in $expected.Keys) {
+            $path = Join-Path dist $name
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing release asset $name. Tag and Cargo versions may differ." }
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sums[$name] -ne $hash) { throw "Checksum mismatch for $name." }
+            $archive = [IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $path).FullName)
+            try {
+              if ($archive.Entries.Count -eq 0) { throw "$name is empty." }
+              if ($null -eq $archive.GetEntry($expected[$name])) { throw "$name is missing $($expected[$name])." }
+              foreach ($entry in $archive.Entries) {
+                if ($entry.Length -le 0) { throw "$name contains an empty member $($entry.FullName)." }
+              }
+            } finally { $archive.Dispose() }
+          }
+          $extra = Get-ChildItem -LiteralPath dist -File | Where-Object Name -notin @($expected.Keys + 'SHA256SUMS.txt')
+          if ($extra) { throw "Unexpected files in dist: $($extra.Name -join ', ')" }
       - name: Attest build provenance for the release ZIPs
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
+          # The step above proved dist holds exactly the three verified
+          # ZIPs plus SHA256SUMS.txt, so this glob cannot attest extras.
           subject-path: 'dist/*.zip'
       - name: Attach verified packages to the version tag
         shell: pwsh
@@ -109,4 +207,16 @@ jobs:
             if (-not (Test-Path -LiteralPath $path)) { throw "Missing release asset $name. Tag and Cargo versions may differ." }
             (Get-Item -LiteralPath $path).FullName
           }
-          gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --title "RustDeck Systems $tag" --generate-notes @assets
+          # Idempotent: re-running a tag workflow replaces the same assets
+          # on the existing release instead of failing on 'already exists'.
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag --repo $env:GITHUB_REPOSITORY --clobber @assets
+          } else {
+            gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --title "RustDeck Systems $tag" --generate-notes @assets
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }
+          $published = (gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets | ConvertFrom-Json).assets.name | Sort-Object
+          if (($published -join ',') -ne (($names | Sort-Object) -join ',')) {
+            throw "Published assets differ from the verified set: $($published -join ', ')"
+          }

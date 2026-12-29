@@ -37,12 +37,16 @@ Generated with packaging/notices.ps1 from locked Cargo metadata for x86_64-pc-wi
 | Package | Version | Declared license |
 |---|---|---|
 '@)
+    if ($deps.Count -eq 0) { throw 'No dependencies found; refusing to generate an empty NOTICE.' }
     $texts = [ordered]@{}
+    $attributed = [Collections.Generic.HashSet[string]]::new()
     foreach ($dep in $deps) {
         if ($dep.license -notin @('MIT', 'MIT OR Apache-2.0', 'Apache-2.0 OR MIT', 'Unlicense OR MIT', '(MIT OR Apache-2.0) AND Unicode-3.0')) {
             throw "Review license for $($dep.name) $($dep.version) before packaging."
         }
+        if (-not $dep.license) { throw "No declared license for $($dep.name) $($dep.version); attribution would be incomplete." }
         $url = if ($dep.source) { "https://crates.io/crates/$($dep.name)/$($dep.version)" } else { $dep.repository }
+        if (-not $url) { throw "No source URL for $($dep.name) $($dep.version); attribution would be incomplete." }
         $notice.Add("| [$($dep.name)]($url) | $($dep.version) | $($dep.license) |")
         $licenses = @(Get-ChildItem -LiteralPath (Split-Path -Parent $dep.manifest_path) -File |
             Where-Object Name -Match '^(license(-mit|-third-party|-unicode|\.txt)?|notice(\.txt)?)$' | Sort-Object Name)
@@ -52,8 +56,16 @@ Generated with packaging/notices.ps1 from locked Cargo metadata for x86_64-pc-wi
             $text = [IO.File]::ReadAllText($license.FullName).Replace("`r`n", "`n").TrimEnd()
             $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
             if (-not $texts.Contains($key)) { $texts[$key] = @{ text = $text; packages = @() } }
+            if (-not $text) { throw "Empty license text $($license.Name) for $($dep.name); attribution would be incomplete." }
             $texts[$key].packages += "$($dep.name) $($dep.version) ($($license.Name))"
+            [void] $attributed.Add("$($dep.name) $($dep.version)")
         }
+    }
+    # Fail loudly rather than ship a NOTICE that silently dropped a
+    # dependency: every package in the locked graph must be attributed.
+    $missing = @($deps | Where-Object { -not $attributed.Contains("$($_.name) $($_.version)") })
+    if ($missing.Count -gt 0) {
+        throw "Attribution missing for: $(($missing | ForEach-Object { "$($_.name) $($_.version)" }) -join ', ')"
     }
     $notice.Add("`n## License texts")
     foreach ($block in $texts.Values) {

@@ -77,7 +77,7 @@ try {
 
     function New-DeckArchive([string] $Name, [Collections.IDictionary] $Files) {
         $path = Join-Path $staging $Name
-        # Zip entries use forward slashes even on Windows, with no wrapper folder.
+        # Zip entries use forward slashes even on Windows.
         $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try {
             $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $true)
@@ -119,7 +119,13 @@ try {
     $addon = New-DeckArchive "rustdeck-$version-x64.zip" $files
     $files['rustdeck.com'] = Join-Path $release 'rustdeck-console.exe'
     $files['README.md'] = Join-Path $root 'README.md'
-    $portable = New-DeckArchive "RustDeck-Systems-$version-portable-x64.zip" $files
+    # The portable ZIP extracts into one versioned folder so its files never
+    # scatter into the download directory. The add-on ZIP keeps rustdeck.exe
+    # at its root because the host expects that layout.
+    $wrapper = "RustDeck-Systems-$version"
+    $portableFiles = [ordered]@{}
+    foreach ($entry in $files.GetEnumerator()) { $portableFiles["$wrapper/$($entry.Key)"] = $entry.Value }
+    $portable = New-DeckArchive "RustDeck-Systems-$version-portable-x64.zip" $portableFiles
     $theme = New-DeckArchive "RustDeck-Theme-$version.zip" ([ordered]@{
         'theme.toml' = Join-Path $PSScriptRoot 'RustDeck/theme.toml'
     })

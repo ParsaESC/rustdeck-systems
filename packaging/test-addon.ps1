@@ -64,6 +64,28 @@ Test-LocalPackage $entry.files.x64 "rustdeck-$version-x64.zip" @{
     'fonts/Vazirmatn-SemiBold.ttf' = 'assets/fonts/Vazirmatn-SemiBold.ttf'
 }
 Test-LocalPackage $themeList[0].file "RustDeck-Theme-$version.zip" @{ 'theme.toml' = 'packaging/RustDeck/theme.toml' }
+# The portable ZIP is verified too, not just the add-on: every member must
+# sit under the single wrapper folder and match this build byte for byte.
+$wrapper = "RustDeck-Systems-$version"
+$portableExpected = @{}
+foreach ($pair in @(
+    @('rustdeck.exe','target/release/rustdeck.exe'),
+    @('RustDeck.View.dll','target/release/RustDeck.View.dll'),
+    @('rustdeck.com','target/release/rustdeck-console.exe'),
+    @('LICENSE','LICENSE'), @('NOTICE.md','NOTICE.md'), @('README.md','README.md'),
+    @('rf-glass-LICENSE.txt','vendor/rf-glass/LICENSE'),
+    @('fonts/OFL.txt','assets/fonts/OFL.txt'),
+    @('fonts/Vazirmatn-Regular.ttf','assets/fonts/Vazirmatn-Regular.ttf'),
+    @('fonts/Vazirmatn-SemiBold.ttf','assets/fonts/Vazirmatn-SemiBold.ttf'))) {
+    $portableExpected["$wrapper/$($pair[0])"] = $pair[1]
+}
+$portablePath = Join-Path $dist "RustDeck-Systems-$version-portable-x64.zip"
+$portableFile = [pscustomobject]@{
+    url = $portablePath
+    sha256 = (Get-FileHash -LiteralPath $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    size = (Get-Item -LiteralPath $portablePath).Length
+}
+Test-LocalPackage $portableFile "RustDeck-Systems-$version-portable-x64.zip" $portableExpected
 
 $tag = [guid]::NewGuid().ToString('N')
 $tempBase = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName
@@ -143,8 +165,14 @@ try {
                 if ($process.MainWindowTitle -ne $entry.name -or !(Test-Path -LiteralPath $db)) {
                     throw "Window or isolated database did not initialize during $mode."
                 }
-                Start-Sleep -Milliseconds 1200
-                $process.Refresh()
+                # Poll for a responsive window with a deadline instead of a
+                # fixed sleep that is flaky on slow runners.
+                $responsiveLimit = [DateTime]::UtcNow.AddSeconds(15)
+                do {
+                    Start-Sleep -Milliseconds 150
+                    $process.Refresh()
+                    if ($process.HasExited) { throw "Early process exit during $mode." }
+                } until (($process.Responding -and $process.MainWindowTitle -eq $entry.name) -or [DateTime]::UtcNow -gt $responsiveLimit)
                 if (-not $process.Responding -or !$process.CloseMainWindow()) { throw "No responsive RustDeck window during $mode." }
             }
             if (!$process.WaitForExit(9000) -or $process.ExitCode -ne 0) { throw "Unclean shutdown during $mode." }
