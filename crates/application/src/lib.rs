@@ -103,6 +103,14 @@ impl Engine {
         self.clear(false)
     }
     fn clear(&mut self, all: bool) -> Result<(), String> {
+        // Session-only history (retention 0) lives in memory, outside the
+        // store check in Store::clear. A stale session (epoch moved on) is
+        // already invalidated, matching history().
+        if self.store.epoch()? == self.session_epoch
+            && self.session.iter().any(|r| r.status == "pending")
+        {
+            return Err("4: Review interrupted changes before clearing history.".into());
+        }
         self.store.clear(all)?;
         self.session.clear();
         self.session_epoch = self.store.epoch()?;

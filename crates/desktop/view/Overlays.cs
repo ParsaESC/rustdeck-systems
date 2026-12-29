@@ -22,6 +22,8 @@ public partial class View {
   if(overlay==null)return;
   root.Children.Remove(overlay);overlay=null;frame.IsEnabled=true;searchBox=null;results.Clear();searchSeq++;
   if(focus&&origin!=null)Keyboard.Focus(origin);origin=null;
+  // A close deferred while busy may have been waiting only on this layer.
+  if(focus)CheckClosePending();
  }
  void CancelLayer(){
   if(overlay!=null){
@@ -48,9 +50,20 @@ public partial class View {
   if(fields!=null)foreach(D field in fields){body.Children.Add(Txt(S(field,"label"),12,"muted"));body.Children.Add(Field(field,S(field,"a")));}
   layout.Children.Add(Scroll(body));Layer(layout,500,false);if(first!=null)first.Focus();
  }
+ void BusyCloseDialog(){
+  // Keep an existing layer (search, confirm, modal) rather than replacing
+  // it; the deferred close still runs once the queue drains and the layer
+  // is dismissed. While applying the root is disabled, so a dialog would
+  // be dead; the deferred close simply runs when Apply finishes.
+  if(frame==null||overlay!=null||applying)return;
+  var buttons=new List<D>{Spec("close",T("Cancel","لغو")),Spec("waitClose",T("Wait and close","صبر و بستن")),Spec("exit",T("Exit now","خروج فوری"))};
+  Dialog(T("Finishing current action","در حال پایان عملیات جاری"),
+   T("RustDeck is still finishing a change you started. Wait for it to complete before closing, or exit now and abandon it.","راست‌دک هنوز در حال انجام تغییری است که شروع کرده‌اید. پیش از بستن صبر کنید تا تمام شود، یا همین حالا خارج شوید و آن را رها کنید."),
+   buttons,null);
+ }
  void ExitDialog(){
   var buttons=new List<D>{Spec("close",T("Keep editing","ادامه ویرایش"))};
-  if(I(data,"count")>0&&invalid.Count==0)buttons.Add(Spec("ed:saveDraft",T("Save as profile","ذخیره به‌عنوان پروفایل")));
+  if((I(data,"count")>0||fieldEdits.Count>0)&&invalid.Count==0)buttons.Add(Spec("ed:saveDraft",T("Save as profile","ذخیره به‌عنوان پروفایل")));
   buttons.Add(Spec("exit",T("Exit without saving","خروج بدون ذخیره")));
   Dialog(T("Pending changes","تغییرات در انتظار"),T("Your draft has not been applied.","پیش‌نویس شما اعمال نشده است."),buttons,null);
  }

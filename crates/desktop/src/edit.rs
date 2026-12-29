@@ -27,6 +27,19 @@ pub struct Editor {
     suggestions: Vec<String>,
 }
 
+impl Editor {
+    /// Identity (setting id + target) of each setting in the form, in order,
+    /// for list-generation change detection. Values are excluded: editing a
+    /// value does not move any index, so it must not invalidate queued
+    /// actions for the same items.
+    pub(crate) fn settings_snapshot(&self) -> Vec<(String, String)> {
+        self.settings
+            .iter()
+            .map(|s| (s.id.clone(), s.target.clone()))
+            .collect()
+    }
+}
+
 fn input(a: &str, label: &str, value: impl ToString) -> Value {
     json!({"a":a,"label":label,"type":"input","value":value.to_string()})
 }
@@ -86,6 +99,18 @@ impl App {
     }
     fn save_rules(&mut self, rules: &[Rule]) -> Result<(), String> {
         self.engine.put(RULES, &json!(rules))
+    }
+    /// Identity of each saved rule, in order, for list-generation change
+    /// detection. `enabled` is excluded so toggling a rule does not
+    /// invalidate queued actions for the same rules. `None` when the rules
+    /// cannot be read, which also counts as a change.
+    pub(crate) fn rules_snapshot(&self) -> Option<Vec<(String, String, bool)>> {
+        self.rules().ok().map(|rules| {
+            rules
+                .iter()
+                .map(|r| (r.name.clone(), r.profile.clone(), r.ac))
+                .collect()
+        })
     }
     fn power_event_name(&self, ac: bool) -> String {
         if ac {
@@ -254,7 +279,7 @@ impl App {
         let mut rows = Vec::new();
         for (i, rule) in rules.iter().enumerate() {
             let mut delete = icon(
-                format!("ed:deleteRule:{i}"),
+                self.action("ed:deleteRule", i),
                 t("Delete rule", "حذف قانون"),
                 "\u{e74d}",
             );
@@ -264,14 +289,14 @@ impl App {
                 rule.name
             ));
             let mut actions = vec![
-                btn(format!("ed:test:{i}"), t("Test", "آزمایش")),
+                btn(self.action("ed:test", i), t("Test", "آزمایش")),
                 icon(
-                    format!("ed:rule:{i}"),
+                    self.action("ed:rule", i),
                     t("Edit rule", "ویرایش قانون"),
                     "\u{e70f}",
                 ),
                 delete,
-                toggle(&format!("ed:toggle:{i}"), &rule.name, rule.enabled),
+                toggle(&self.action("ed:toggle", i), &rule.name, rule.enabled),
             ];
             let connected = self
                 .profiles
@@ -282,7 +307,7 @@ impl App {
             {
                 actions.insert(
                     0,
-                    btn(format!("reviewProfile:{index}"), t("Review", "مرور")),
+                    btn(self.action("reviewProfile", index), t("Review", "مرور")),
                 );
             }
             let target = if connected.is_none() {
@@ -349,7 +374,7 @@ impl App {
             let label = catalog::find(&s.id)
                 .map(|e| e.title(self.fa))
                 .unwrap_or(&s.id);
-            let action = format!("ed:value:{i}");
+            let action = self.action("ed:value", i);
             let mut controls = Vec::new();
             let mut hint = if s.id.starts_with("audio.") {
                 if domain::is_portable(&s.target) {
@@ -384,7 +409,7 @@ impl App {
             } else if s.id == "mouse.lines" {
                 let page = s.value["mode"] == "page";
                 controls.push(choice(
-                    &format!("ed:mode:{i}"),
+                    &self.action("ed:mode", i),
                     label,
                     usize::from(page),
                     vec![t("Lines", "خط"), t("One page", "یک صفحه")],
@@ -412,7 +437,7 @@ impl App {
                 ));
             }
             controls.push(icon(
-                format!("ed:remove:{i}"),
+                self.action("ed:remove", i),
                 t("Remove from profile", "حذف از پروفایل"),
                 "\u{e74d}",
             ));
@@ -773,7 +798,27 @@ impl App {
             .strip_prefix("ed:")
             .ok_or("2: Unknown editor action.")?;
         let (cmd, arg) = a.split_once(':').unwrap_or((a, ""));
-        let i = arg.parse::<usize>().unwrap_or(usize::MAX);
+        // Index actions carry the list generation they were rendered with
+        // (`ed:remove:{gen}:{i}`); a stale one is rejected rather than
+        // applied to whatever item now sits at that index. `ed:rule`
+        // without an argument creates a rule and has no index to check.
+        let indexed = matches!(
+            cmd,
+            "edit"
+                | "duplicate"
+                | "delete"
+                | "value"
+                | "mode"
+                | "remove"
+                | "test"
+                | "deleteRule"
+                | "toggle"
+        ) || (cmd == "rule" && !arg.is_empty());
+        let i = if indexed {
+            self.stale_index(arg)?
+        } else {
+            usize::MAX
+        };
         match cmd {
             "new" | "capture" | "saveDraft" | "edit" | "duplicate" => self.start_form(cmd, i)?,
             "delete" => self.remove_profile(i)?,
@@ -835,7 +880,7 @@ impl App {
                     .map(|(k, v)| (if k > i { k - 1 } else { k }, v))
                     .collect();
             }
-            _ => self.rule_action(cmd, arg.parse().ok(), val)?,
+            _ => self.rule_action(cmd, indexed.then_some(i), val)?,
         }
         Ok(())
     }

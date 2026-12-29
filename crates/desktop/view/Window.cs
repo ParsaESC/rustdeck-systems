@@ -32,7 +32,8 @@ public partial class View {
  FileSystemWatcher watch;
  DispatcherTimer refreshTimer,powerTimer,lookTimer;
  string reload="refresh",error="",previousPage="",lastStyle="";
- int sent,seen;
+ int sent,seen,busyMutating;
+ bool closePending;
  DispatcherTimer delayedRead;
  bool osFa=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="fa";
  string T(string en,string ir){return fa?ir:en;}
@@ -163,10 +164,21 @@ public partial class View {
   Activated+=delegate{if(started&&!applying){reload="refresh";Restart(refreshTimer);}};
   Closing+=delegate(object sender,System.ComponentModel.CancelEventArgs e){
    if(forceExit)return;
-   if(applying){e.Cancel=true;return;}
-   if(started&&(I(data,"count")>0||invalid.Count>0||waiting)){e.Cancel=true;ExitDialog();}
+   // Never abandon a mutating request (or anything queued behind it) by
+   // closing over it: defer the close until the queue has drained. Before
+   // the first response there is only the initial read, and closing is the
+   // documented way to cancel it, so that path stays immediate.
+   if(started&&(applying||busyMutating>0||sent>seen)){e.Cancel=true;closePending=true;BusyCloseDialog();return;}
+   if(started&&(I(data,"count")>0||invalid.Count>0||fieldEdits.Count>0||waiting)){e.Cancel=true;ExitDialog();}
   };
-  Closed+=delegate{quitting=true;StopMeter();StopInternetChecks();if(watch!=null)watch.Dispose();StopMaterial();work.CompleteAdding();if(worker!=null)worker.Join(3500);};
+  Closed+=delegate{
+   quitting=true;StopMeter();StopInternetChecks();if(watch!=null)watch.Dispose();StopMaterial();work.CompleteAdding();
+   // A normal close only happens once the queue has drained, so waiting for
+   // the worker here just waits for its stop handshake. The bounded join is
+   // only for an insisted exit (or cancelling the initial read), where the
+   // user has explicitly chosen to abandon whatever is still running.
+   if(worker!=null){if(forceExit||!started)worker.Join(3500);else worker.Join();}
+  };
  }
  IntPtr WinEvent(IntPtr h,int id,IntPtr w,IntPtr l,ref bool handled){
   if(started&&!quitting){
@@ -178,18 +190,56 @@ public partial class View {
    }
   }return IntPtr.Zero;
  }
- void Send(string action,string val=""){
-  if(quitting||applying)return;
+ // Action strings are opaque here; classification is by verb token only.
+ // Anything not known to be a read, navigation or view-state change is
+ // treated as mutating, so a new destructive action is locked by default
+ // while a request is waiting instead of acting on a stale list.
+ static bool IsMutatingAction(string action){
+  if(action==null||action=="")return false;
+  if(action=="sidebar"||action=="search"||action=="licenses"||action=="close"||action=="exit"||action=="waitClose"
+   ||action=="back"||action=="forward"||action=="start"||action=="refresh"||action=="audio"||action=="devices"
+   ||action=="look"||action=="power"||action=="closeReview"||action=="pins"||action=="controls"||action=="sort"
+   ||action=="controlFilter")return false;
+  if(action.StartsWith("nav:")||action.StartsWith("open:"))return false;
+  if(action.StartsWith("net:")&&action!="net:adapter")return false;
+  if(action.StartsWith("hist:")&&action!="hist:save")return false;
+  return true;
+ }
+ // Save/Review/Apply must not run ahead of uncommitted field edits.
+ static bool NeedsFieldCommit(string action){
+  if(action=="apply"||action=="review")return true;
+  if(action==null||action.StartsWith("hist:"))return false;
+  foreach(string token in action.Split(new char[]{':','.'}))
+   if(token.StartsWith("save")||token.StartsWith("review"))return true;
+  return false;
+ }
+ void CheckClosePending(){
+  if(!closePending||quitting||applying||busyMutating>0||sent>seen||overlay!=null)return;
+  closePending=false;Close();
+ }
+ // Returns false when the action was not queued (locked while waiting,
+ // blocked by an invalid field, applying or quitting) so callers that
+ // already changed their own visual state can revert or keep the edit.
+ bool Send(string action,string val=""){
+  if(quitting||applying)return false;
   bool transient=action=="audio"||action=="refresh"||action=="devices"||action=="look"||action=="power";
-  if(action=="apply"||action=="review"){
-   if(!CommitField()||invalid.Count!=0){ValidationChanged();return;}
-   if(action=="apply"){applying=true;root.IsEnabled=false;}
+  bool mutating=IsMutatingAction(action);
+  // One mutating request at a time: a second one would be queued against
+  // the list the first one is about to change. Field commits made as part
+  // of a Save/Review/Apply batch are the exception; they are captured from
+  // the visible fields and queued, in order, ahead of that one action.
+  if(waiting&&mutating&&commitBatch==0)return false;
+  if(NeedsFieldCommit(action)){
+   if(!CommitAllFields()||invalid.Count!=0){ValidationChanged();return false;}
   }
+  if(action=="apply"){applying=true;root.IsEnabled=false;}
   if(action=="discard"||action=="clearData"||action=="ed:cancel")ClearFieldEdits();
   if(!transient)error="";
   bool search=action=="search";
   int seq=search?++searchSeq:++sent;
   if(!search)waiting=true;
+  if(mutating)busyMutating++;
+  RefreshLock();
   long handle=hwnd.ToInt64();
   work.Add(delegate{
    if(search&&seq!=searchSeq)return;
@@ -197,23 +247,28 @@ public partial class View {
    try{result=Call(new{a=action,v=val,seq=seq,hwnd=handle,fa=osFa});}
    catch(Exception e){result=new D{{"error",e.Message}};}
    Dispatcher.BeginInvoke(new Action(delegate{
-    if(quitting)return;
+    if(quitting){if(mutating)busyMutating--;return;}
     if(search){if(seq==searchSeq&&searchBox!=null)ShowHits(result);return;}
-    if(seq<seen)return;seen=seq;waiting=seq!=sent;
+    if(seq<seen){if(mutating)busyMutating--;RefreshLock();CheckClosePending();return;}
+    seen=seq;waiting=seq!=sent;
+    if(mutating)busyMutating--;
     if(action=="apply"){applying=false;root.IsEnabled=true;}
     if(result.ContainsKey("error"))error=S(result,"error");
     if(!result.ContainsKey("page")){
      if(!started){delayedRead.Stop();root.Background=Brushes.White;root.Children.Clear();root.Children.Add(new TextBlock{Text=error,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(32)});}
-     else Alert(error);return;
+     else Alert(error);
+     RefreshLock();CheckClosePending();return;
     }
     started=true;
-    if(transient&&(Keyboard.FocusedElement is TextBox||overlay!=null)&&action!="look"&&action!="power"){return;}
+    if(transient&&(Keyboard.FocusedElement is TextBox||overlay!=null)&&action!="look"&&action!="power"){RefreshLock();CheckClosePending();return;}
     if(!transient&&result.ContainsKey("error")&&Obj(result,"modal")==null)Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(()=>Alert(error)));
     string oldPage=S(data,"page");bool oldReview=B(data,"review");
     data=result;
     if(!waiting||action=="apply"||action=="start")Render(oldPage,oldReview);
+    RefreshLock();CheckClosePending();
    }));
   });
+  return true;
  }
 }
 }

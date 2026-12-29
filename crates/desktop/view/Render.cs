@@ -35,6 +35,11 @@ public partial class View {
   if(overlay!=null)Dismiss(false);
   finishes.Clear();StyleView();
   tags.Clear();anchors.Clear();regions.Clear();submit=null;reviewScroll=null;
+  mutatingControls.Clear();lockedState.Clear();visibleFields.Clear();
+  // Unfinished edits survive a background refresh of the same page, but
+  // row ids are reused between pages/items, so leaving the page drops
+  // them rather than letting one item's text appear on another.
+  if(oldPage!=""&&oldPage!=page){fieldEdits.Clear();invalid.Clear();}
   var newFrame=new DockPanel();frame=newFrame;
   Docked(frame,Toolbar(),Dock.Top);
   body=GridOf(248,-1);frame.Children.Add(body);sidebar=Navigation();Put(body,sidebar);
@@ -68,6 +73,7 @@ public partial class View {
   mainScroll=Scroll(main);content.Children.Add(mainScroll);regions.Add(main);
   inspector=null;
   if(B(data,"review")){inspector=Review(Obj(data,"diff"));Put(workspace,inspector,1);regions.Add(inspector);if(!oldReview)Fade(inspector);}
+  PruneInvalid();ValidationChanged();
   var bottom=new DockPanel{MinHeight=32,Margin=new Thickness(16,0,10,0)};
   int count=I(data,"count");
   string status=error!=""?error:S(data,"notice");

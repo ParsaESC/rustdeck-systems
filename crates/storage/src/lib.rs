@@ -230,6 +230,19 @@ impl Store {
     }
     pub fn clear(&self, all: bool) -> Result<(), String> {
         let _guard = self.lock()?;
+        // A pending run is the only recovery/undo journal for an interrupted
+        // apply; refuse to destroy it, as set_retention does. Read the raw
+        // status so a damaged row cannot block clearing damaged history.
+        let pending = self
+            .db
+            .query("SELECT body FROM runs", &[])?
+            .iter()
+            .any(|body| {
+                serde_json::from_str::<Value>(body).is_ok_and(|run| run["status"] == "pending")
+            });
+        if pending {
+            return Err("4: Review interrupted changes before clearing history.".into());
+        }
         self.db.transaction(|| {
             self.db.execute("DELETE FROM runs", &[])?;
             self.db.execute("UPDATE policy SET epoch=epoch+1", &[])?;
@@ -278,5 +291,37 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         assert!(Store::open(dir.path()).is_err());
         assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    #[test]
+    fn clear_refuses_while_a_run_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut run = Run {
+            id: "interrupted".into(),
+            time: 1,
+            source: "test".into(),
+            profile: None,
+            undo_of: None,
+            items: Vec::new(),
+            status: "pending".into(),
+        };
+        let guard = store.lock().unwrap();
+        store.record(&guard, &run, 30).unwrap();
+        drop(guard);
+        assert!(store.clear(false).unwrap_err().starts_with("4:"));
+        assert!(store.clear(true).unwrap_err().starts_with("4:"));
+        assert_eq!(store.history().unwrap().len(), 1);
+        run.status = "partial".into();
+        let guard = store.lock().unwrap();
+        store.record(&guard, &run, 30).unwrap();
+        drop(guard);
+        store.clear(false).unwrap();
+        assert!(store.history().unwrap().is_empty());
+        // Damaged rows must not block clearing damaged history.
+        store
+            .db
+            .execute("INSERT INTO runs (id,body) VALUES('bad','not json')", &[])
+            .unwrap();
+        store.clear(true).unwrap();
     }
 }

@@ -15,6 +15,25 @@ public partial class View {
  Dictionary<string,FrameworkElement> anchors=new Dictionary<string,FrameworkElement>();
  Dictionary<string,FrameworkElement> tags=new Dictionary<string,FrameworkElement>();
  List<FrameworkElement> regions=new List<FrameworkElement>();
+ // Controls whose action mutates something. While a request is waiting they
+ // are disabled (and Send drops the action) so a second click cannot queue
+ // a positional action against a list that is about to change. Navigation,
+ // search and other read/view actions stay usable.
+ List<FrameworkElement> mutatingControls=new List<FrameworkElement>();
+ Dictionary<FrameworkElement,bool> lockedState=new Dictionary<FrameworkElement,bool>();
+ void RegisterMutating(FrameworkElement el,string action){
+  if(el==null||!IsMutatingAction(action)||mutatingControls.Contains(el))return;
+  mutatingControls.Add(el);
+  if(waiting||applying){lockedState[el]=el.IsEnabled;el.IsEnabled=false;}
+ }
+ void RefreshLock(){
+  bool locked=waiting||applying;
+  foreach(var el in mutatingControls){
+   if(locked){if(!lockedState.ContainsKey(el)){lockedState[el]=el.IsEnabled;el.IsEnabled=false;}}
+   else if(lockedState.ContainsKey(el)){el.IsEnabled=lockedState[el];lockedState.Remove(el);}
+  }
+  if(!locked)ValidationChanged();
+ }
  ScrollViewer mainScroll,sideScroll,reviewScroll;
  Button submit,searchButton;
  DockPanel frame,content;
@@ -87,6 +106,7 @@ public partial class View {
    row.Children.Add(Txt(label,12,"muted"));var glyph=Glyph("\uE8A7",15);glyph.Margin=new Thickness(10,0,0,0);row.Children.Add(glyph);b.Content=row;
   }else b.Content=Txt(label,14,primary?"onAccent":"ink",primary);
   AutomationProperties.SetName(b,label);AutomationProperties.SetAutomationId(b,a);if(a!="")tags[a]=b;
+  RegisterMutating(b,a);
   b.Click+=delegate{Click(spec,S(spec,"v"));};
   return b;
  }
@@ -96,7 +116,10 @@ public partial class View {
   if(action=="sidebar"){ToggleSidebar();return;}
   if(action=="search"){OpenSearch("");return;}
   if(action=="licenses"){Licenses();return;}
-  if(action=="close"){Dismiss();return;}
+  // "close" dismisses a dialog; from the busy-close dialog it is the
+  // Cancel choice, so it also drops a deferred close.
+  if(action=="close"){closePending=false;Dismiss();return;}
+  if(action=="waitClose"){closePending=true;Dismiss();CheckClosePending();return;}
   if(action=="exit"){forceExit=true;Close();return;}
   if(spec.ContainsKey("copy")){try{Clipboard.SetText(S(spec,"copy"));}catch(Exception e){Alert(e.Message);}return;}
   if(spec.ContainsKey("confirm")){
@@ -104,7 +127,10 @@ public partial class View {
    var yes=Spec(action,T("Continue","ادامه"));yes["v"]=action=="apply"?"confirmed":val;yes["primary"]=true;
    Dialog("RustDeck Systems",prompt,new[]{Spec("close",T("Cancel","لغو")),yes},null);return;
   }
-  if(action=="apply"&&waiting){return;}
+  // A confirm dialog opened before the wait stays open; its Continue is
+  // re-checked here and can be retried once the response arrives. This is
+  // before the file picker so a locked export/import never opens one.
+  if(waiting&&IsMutatingAction(action)){return;}
   if(S(spec,"file")!=""){
    Microsoft.Win32.FileDialog file=S(spec,"file")=="open"?(Microsoft.Win32.FileDialog)new Microsoft.Win32.OpenFileDialog{CheckFileExists=true}:new Microsoft.Win32.SaveFileDialog{OverwritePrompt=true,AddExtension=true,DefaultExt=".json"};
    file.Filter="JSON (*.json)|*.json";if(file.ShowDialog(this)!=true)return;val=file.FileName;
@@ -115,7 +141,7 @@ public partial class View {
   Send(action,val);
  }
  void ValidationChanged(){
-  if(submit!=null)submit.IsEnabled=invalid.Count==0&&!applying&&!B(Obj(Obj(data,"diff"),"apply"),"disabled");
+  if(submit!=null)submit.IsEnabled=invalid.Count==0&&!applying&&!waiting&&!B(Obj(Obj(data,"diff"),"apply"),"disabled");
  }
  FrameworkElement Row(D item){
   string id=S(item,"id"),title=S(item,"title"),sub=S(item,"sub"),glyph=S(item,"icon");

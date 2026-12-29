@@ -17,9 +17,45 @@ public partial class View {
     // user-entered names flow only through WPF values, never through this parser.
     readonly Dictionary<string,ControlTemplate> fieldTemplates = new Dictionary<string,ControlTemplate>();
     readonly Dictionary<string,string> fieldEdits = new Dictionary<string,string>();
-    Func<bool> pendingField;
-    bool CommitField() { return pendingField == null || pendingField(); }
-    void ClearFieldEdits() { pendingField = null; fieldEdits.Clear(); invalid.Clear(); }
+    // Every visible editable field, in render order. Save/Review/Apply
+    // commit all of them, not just the last one that had focus, so an edit
+    // in a field the user tabbed away from cannot be left behind (or, with
+    // reusable row ids, surface later on a different item). Unfinished
+    // edits stay in fieldEdits across a background refresh of the same page.
+    sealed class FieldEntry {
+        public string Key;
+        public TextBox Box;
+        public Func<bool> Commit;
+    }
+    readonly List<FieldEntry> visibleFields = new List<FieldEntry>();
+    int commitBatch;
+    bool CommitAllFields() {
+        bool ok=true;
+        FieldEntry first=null;
+        commitBatch++;
+        try {
+            foreach(FieldEntry entry in new List<FieldEntry>(visibleFields)) {
+                if(!entry.Box.IsLoaded) { visibleFields.Remove(entry); continue; }
+                if(!entry.Commit()) { ok=false; if(first==null) first=entry; }
+            }
+        } finally { commitBatch--; }
+        if(first!=null) { first.Box.BringIntoView(); first.Box.Focus(); }
+        return ok;
+    }
+    // Invalid state is keyed by the full field identity (rowId|action) and
+    // pruned to fields that are actually present, so a stale entry can
+    // never block Apply invisibly; a present invalid field shows its own
+    // message and is focused when a commit is attempted.
+    void PruneInvalid() {
+        // The registry is rebuilt by Render before this runs, so its keys
+        // are exactly the fields being shown (they may not be loaded yet).
+        var live=new HashSet<string>();
+        foreach(FieldEntry entry in visibleFields) live.Add(entry.Key);
+        var stale=new List<string>();
+        foreach(string key in invalid.Keys) if(!live.Contains(key)) stale.Add(key);
+        foreach(string key in stale) invalid.Remove(key);
+    }
+    void ClearFieldEdits() { visibleFields.Clear(); fieldEdits.Clear(); invalid.Clear(); }
     ControlTemplate FieldTemplate(string key,string target,string body) {
         ControlTemplate result;
         if(!fieldTemplates.TryGetValue(key,out result)) {
@@ -112,7 +148,9 @@ public partial class View {
         b.Loaded+=delegate{draw(false);};
         Action changed=delegate{
             draw(true);
-            Send(S(spec,"a"),b.IsChecked==true?"true":"false");
+            // Locked while waiting: put the switch back instead of showing
+            // a state that was never sent.
+            if(!Send(S(spec,"a"),b.IsChecked==true?"true":"false")) { b.IsChecked=b.IsChecked!=true; draw(true); }
         };
         b.Click+=delegate{changed();};
         b.PreviewKeyDown+=delegate(object sender,KeyEventArgs e) {
@@ -172,8 +210,9 @@ public partial class View {
         int selected=c.SelectedIndex;
         Action submit=delegate{
             if(c.SelectedIndex<0||c.SelectedIndex==selected)return;
-            selected=c.SelectedIndex;
-            Send(S(spec,"a"),selected.ToString(CultureInfo.InvariantCulture));
+            int now=c.SelectedIndex;
+            if(!Send(S(spec,"a"),now.ToString(CultureInfo.InvariantCulture))) { c.SelectedIndex=selected; return; }
+            selected=now;
         };
         c.SelectionChanged+=delegate{ if(!c.IsDropDownOpen) submit(); };
         c.DropDownClosed+=delegate { submit(); };
@@ -326,9 +365,9 @@ public partial class View {
             string proposed=ReadFieldDigits(box.Text);
             bool good=proposed==original || (int.TryParse(proposed,NumberStyles.None,CultureInfo.InvariantCulture,out n) && n>=min && n<=max);
             string reason=good?"":String.Format(T("Enter {0} to {1}.","عددی از {0} تا {1} وارد کنید."),FieldDigits(min.ToString()),FieldDigits(max.ToString()));
-            bool changed=invalid.ContainsKey(rowId)==good;
-            if(good)invalid.Remove(rowId);
-            else invalid[rowId]=reason;
+            bool changed=invalid.ContainsKey(key)==good;
+            if(good)invalid.Remove(key);
+            else invalid[key]=reason;
             box.BorderBrush=C(good?"controlEdge":"error");
             message.Text=reason;
             message.Visibility=good?Visibility.Collapsed:Visibility.Visible;
@@ -340,23 +379,38 @@ public partial class View {
             if(test)return true;
             if(composing||!validate())return false;
             string proposed=numeric?ReadFieldDigits(box.Text):box.Text;
-            fieldEdits.Remove(key);
             if(proposed!=original) {
+                // Locked while waiting (or applying): keep the edit instead
+                // of dropping it; a later Save/Review/Apply commits it.
+                if(!Send(action,proposed)) { fieldEdits[key]=box.Text; return false; }
                 original=proposed;
                 if(slider!=null){
                     fromSlider=true;slider.Value=Int32.Parse(proposed,CultureInfo.InvariantCulture);fromSlider=false;
                 }
-                Send(action,proposed);
             }
+            fieldEdits.Remove(key);
             return true;
         };
-        box.GotKeyboardFocus+=delegate{pendingField=commit;};
+        if(!test)visibleFields.Add(new FieldEntry{Key=key,Box=box,Commit=commit});
         box.LostKeyboardFocus+=delegate{
-            if(pendingField==commit)pendingField=null;
             composing=false;
-            if(box.IsLoaded)commit();
+            if(!box.IsLoaded)return;
+            if(overlay!=null){
+                // A dialog opening over the page must not commit the field
+                // behind it; a field inside the dialog still commits.
+                bool inOverlay=false;
+                for(DependencyObject p=box;p!=null;p=VisualTreeHelper.GetParent(p))
+                    if(p==overlay){inOverlay=true;break;}
+                if(!inOverlay)return;
+            }
+            // Focus moving to Save/Review/Apply: that action commits every
+            // visible field itself. Committing here first would set waiting
+            // and lock the very button being clicked.
+            var focused=Keyboard.FocusedElement as FrameworkElement;
+            string focusedAction=focused==null?null:focused.Tag as string;
+            if(focusedAction!=null&&NeedsFieldCommit(focusedAction))return;
+            commit();
         };
-        box.Unloaded+=delegate{ if(pendingField==commit)pendingField=null; };
         TextCompositionManager.AddPreviewTextInputStartHandler(box,delegate{composing=true;});
         TextCompositionManager.AddPreviewTextInputHandler(box,delegate{composing=false;});
         box.TextChanged+=delegate{
@@ -382,9 +436,10 @@ public partial class View {
             Action submit=delegate{
                 int now=(int)Math.Round(slider.Value);
                 if(now==sent)return;
+                string value=now.ToString(CultureInfo.InvariantCulture);
+                if(!Send(action,value)) { fieldEdits[key]=box.Text; return; }
                 sent=now;
-                original=now.ToString(CultureInfo.InvariantCulture);
-                Send(action,original);
+                original=value;
             };
             slider.PreviewMouseLeftButtonDown+=delegate{dragging=true;};
             slider.AddHandler(Mouse.PreviewMouseUpEvent,new MouseButtonEventHandler(delegate(object o,MouseButtonEventArgs e){
@@ -406,16 +461,19 @@ public partial class View {
     }
 
     FrameworkElement Field(D spec,string rowId) {
+        FrameworkElement result;
         switch(S(spec,"type")){
-            case "slider": return InputField(spec,rowId,true,SliderField(spec),false);
-            case "number": return InputField(spec,rowId,true,null,false);
-            case "input": return InputField(spec,rowId,false,null,false);
-            case "test": return InputField(spec,rowId,false,null,true);
-            case "choice": return ChoiceField(spec);
-            case "switch": return ToggleField(spec,false);
-            case "check": return ToggleField(spec,true);
-            default:return ButtonFor(spec);
+            case "slider": result=InputField(spec,rowId,true,SliderField(spec),false);break;
+            case "number": result=InputField(spec,rowId,true,null,false);break;
+            case "input": result=InputField(spec,rowId,false,null,false);break;
+            case "test": result=InputField(spec,rowId,false,null,true);break;
+            case "choice": result=ChoiceField(spec);break;
+            case "switch": result=ToggleField(spec,false);break;
+            case "check": result=ToggleField(spec,true);break;
+            default:result=ButtonFor(spec);break;
         }
+        RegisterMutating(result,S(spec,"a"));
+        return result;
     }
 }
 }

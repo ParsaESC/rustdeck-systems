@@ -308,3 +308,46 @@ fn retention_preserves_recent_and_clear_does_not_change_devices() {
     assert!(e.history().unwrap().is_empty());
     assert_eq!(p.writes.len(), writes);
 }
+
+#[test]
+fn clear_refuses_while_a_run_is_pending() {
+    let (mut e, mut p, _dir) = setup();
+    let changes = presentation(&mut p);
+    let mut run = apply(&mut e, &mut p, &changes);
+    run.status = "pending".into();
+    run.items[2].status = "pending".into();
+    run.items[2].verified = None;
+    let guard = e.store.lock().unwrap();
+    e.store.record(&guard, &run, 30).unwrap();
+    drop(guard);
+    e.put("key", &json!("keep")).unwrap();
+    assert!(e.clear_history().unwrap_err().starts_with("4:"));
+    assert!(e.clear_data().unwrap_err().starts_with("4:"));
+    assert_eq!(e.history().unwrap()[0].status, "pending");
+    assert_eq!(e.get("key").unwrap(), Some(json!("keep")));
+    e.recover(&mut p).unwrap();
+    e.clear_history().unwrap();
+    assert!(e.history().unwrap().is_empty());
+    let change = p.draft("mouse.speed", "user", json!(9));
+    apply(&mut e, &mut p, &[change]);
+    e.clear_data().unwrap();
+    assert!(e.history().unwrap().is_empty());
+    assert_eq!(e.get("key").unwrap(), None);
+}
+
+#[test]
+fn clear_refuses_while_a_session_run_is_pending() {
+    let (mut e, mut p, _dir) = setup();
+    e.set_retention(0).unwrap();
+    let changes = presentation(&mut p);
+    apply(&mut e, &mut p, &changes);
+    e.session[0].status = "pending".into();
+    e.session[0].items[2].status = "pending".into();
+    e.session[0].items[2].verified = None;
+    assert!(e.clear_history().unwrap_err().starts_with("4:"));
+    assert!(e.clear_data().unwrap_err().starts_with("4:"));
+    assert_eq!(e.history().unwrap()[0].status, "pending");
+    e.recover(&mut p).unwrap();
+    e.clear_history().unwrap();
+    assert!(e.history().unwrap().is_empty());
+}

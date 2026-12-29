@@ -69,7 +69,14 @@ public partial class View {
   foreach(string id in new[]{"history","automations","system","display","audio","network","personalization","apps","accounts","language","gaming","accessibility","privacy","updates","diagnostics","preferences","home"}){
    string route=id;tests.Enqueue(()=>Send("nav:"+route));tests.Enqueue(()=>{if(S(data,"page")!=route)throw new Exception("Navigation failed "+route);});
   }
-  tests.Enqueue(()=>Send("delete:0"));
+  tests.Enqueue(()=>Send("nav:profiles"));
+  tests.Enqueue(()=>{
+   // Index actions carry a list-generation token; send the rendered
+   // button's own action string instead of constructing one.
+   string action=null;foreach(string key in tags.Keys)if(key.StartsWith("delete:"))action=key;
+   if(action==null)throw new Exception("Profile delete action missing");
+   Send(action);
+  });
   tests.Enqueue(()=>Send("pref:theme","1"));
   tests.Enqueue(()=>Capture("light"));
   tests.Enqueue(()=>Send("pref:lang","2"));

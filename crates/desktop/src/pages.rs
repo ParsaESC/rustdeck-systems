@@ -257,14 +257,14 @@ impl App {
             let mut items = vec![];
             if i > 0 {
                 items.push(icon(
-                    format!("up:{i}"),
+                    self.action("up", i),
                     self.t("Move up", "بالا"),
                     "\u{e74a}",
                 ))
             }
             if i + 1 < self.pins.len() {
                 items.push(icon(
-                    format!("down:{i}"),
+                    self.action("down", i),
                     self.t("Move down", "پایین"),
                     "\u{e74b}",
                 ))
@@ -476,12 +476,12 @@ impl App {
  for t in p.settings.iter().map(|s|&s.target).filter(|s|s.as_str()!="user").collect::<std::collections::BTreeSet<_>>(){details+=&format!(" · {}",self.output_name(t))}
  }
  let mut buttons=vec![];
- if !p.settings.is_empty(){buttons.push(btn(format!("reviewProfile:{i}"),&review))}
+ if !p.settings.is_empty(){buttons.push(btn(self.action("reviewProfile", i),&review))}
  if !home{
- buttons.push(icon(format!("ed:edit:{i}"),self.t("Edit","ویرایش"),"\u{e70f}"));
- buttons.push(icon(format!("ed:duplicate:{i}"),self.t("Duplicate","نسخه‌برداری"),"\u{e8c8}"));
- buttons.push(json!({"a":format!("export:{i}"),"label":self.t("Export JSON","خروجی JSON"),"file":"save","icon":"\u{e74e}"}));
- buttons.push(json!({"a":format!("delete:{i}"),"label":self.t("Delete","حذف"),"confirm":format!("{}  {}?",self.t("Delete profile","حذف پروفایل"),p.name),"icon":"\u{e74d}"}));
+ buttons.push(icon(self.action("ed:edit", i),self.t("Edit","ویرایش"),"\u{e70f}"));
+ buttons.push(icon(self.action("ed:duplicate", i),self.t("Duplicate","نسخه‌برداری"),"\u{e8c8}"));
+ buttons.push(json!({"a":self.action("export", i),"label":self.t("Export JSON","خروجی JSON"),"file":"save","icon":"\u{e74e}"}));
+ buttons.push(json!({"a":self.action("delete", i),"label":self.t("Delete","حذف"),"confirm":format!("{}  {}?",self.t("Delete profile","حذف پروفایل"),p.name),"icon":"\u{e74d}"}));
  }
  row(&format!("profile{i}"),&p.name,details,buttons)
  }).collect();
@@ -675,7 +675,7 @@ impl App {
             }
             let title = self.name(&b.id);
             diffs.push(json!({"title":title,"sub":sub,"old":self.display(&b.id,&b.value),"new":self.display(&b.id,&c.value),"risk":needs_confirmation(c)||conflict,
- "check":{"type":"check","a":format!("include:{i}"),"label":title,"value":!self.excluded.contains(&i)}}))
+ "check":{"type":"check","a":self.action("include", i),"label":title,"value":!self.excluded.contains(&i)}}))
         }
         let selected = self.selected();
         let mut warnings = self.skipped.clone();
@@ -792,7 +792,7 @@ impl App {
                         &p.name,
                         &self.notice,
                         vec![
-                            btn(format!("reviewProfile:{i}"), self.t("Review", "مرور")),
+                            btn(self.action("reviewProfile", i), self.t("Review", "مرور")),
                             btn("cancel", self.t("Dismiss", "بستن")),
                         ],
                     )],

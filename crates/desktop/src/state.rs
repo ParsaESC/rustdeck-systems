@@ -44,6 +44,13 @@ pub struct App {
     pub maps: BTreeMap<String, String>,
     pub system_fa: bool,
     pub disabled: bool,
+    /// Generation of every index-addressed list the view can act on
+    /// (profiles, draft, editor settings, rules, pins). Index actions carry
+    /// the generation they were rendered with (`delete:{generation}:{i}`); dispatch
+    /// bumps it whenever one of those lists changes, so a click queued
+    /// against an older rendering is rejected instead of landing on whatever
+    /// item now sits at that index.
+    pub list_gen: u64,
     subscription: Option<deck_windows::Subscription>,
 }
 fn pins() -> Vec<String> {
@@ -51,6 +58,34 @@ fn pins() -> Vec<String> {
         .map(String::from)
         .to_vec()
 }
+
+/// Format an index action with the list generation it was rendered against:
+/// `delete:{generation}:{i}`. Parsed back by [`parse_gen_index`].
+pub(crate) fn gen_action(cmd: &str, generation: u64, i: usize) -> String {
+    format!("{cmd}:{generation}:{i}")
+}
+
+/// Recover the index from a `{generation}:{i}` action argument, but only when the
+/// generation still matches the current lists. A missing, malformed or stale
+/// generation yields `None` so the caller can reject the action instead of
+/// guessing which item the user meant.
+pub(crate) fn parse_gen_index(arg: &str, generation: u64) -> Option<usize> {
+    let (seen, index) = arg.split_once(':')?;
+    if seen.parse::<u64>().ok()? != generation {
+        return None;
+    }
+    index.parse().ok()
+}
+
+/// Join a success notice with a refresh warning without hiding either.
+fn with_warning(notice: &str, warning: &str) -> String {
+    if notice.is_empty() {
+        warning.into()
+    } else {
+        format!("{notice}  {warning}")
+    }
+}
+
 impl App {
     pub fn new(req: &Value) -> Fallible<Self> {
         let mut engine = Engine::open()?;
@@ -104,6 +139,7 @@ impl App {
             maps: BTreeMap::new(),
             system_fa: req["fa"] == true,
             disabled: false,
+            list_gen: 1,
             subscription: deck_windows::subscribe(
                 req["hwnd"].as_i64().unwrap_or_default() as isize,
                 0x8001,
@@ -141,6 +177,46 @@ impl App {
     }
     pub fn t(&self, en: &str, fa: &str) -> String {
         if self.fa { fa } else { en }.into()
+    }
+    /// Index action string stamped with the current list generation.
+    pub(crate) fn action(&self, cmd: &str, i: usize) -> String {
+        gen_action(cmd, self.list_gen, i)
+    }
+    /// Index from a generation-stamped action argument, or a bilingual
+    /// rejection when the list moved on since the action was rendered.
+    pub(crate) fn stale_index(&self, arg: &str) -> Fallible<usize> {
+        parse_gen_index(arg, self.list_gen).ok_or_else(|| {
+            self.t(
+                "The list changed. Review the current items and try again.",
+                "فهرست تغییر کرده است. موارد فعلی را بررسی کنید و دوباره تلاش کنید.",
+            )
+        })
+    }
+    /// Identity sequence of every list an index action can address, for
+    /// change detection. An index keeps meaning the same item exactly when
+    /// its list's identity sequence is unchanged, so values are excluded:
+    /// editing a draft or editor value must not invalidate queued actions
+    /// for the same items, while adding, removing, renaming or reordering
+    /// items must.
+    fn list_snapshot(
+        &self,
+    ) -> (
+        Vec<String>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+        Vec<String>,
+        Option<Vec<(String, String, bool)>>,
+    ) {
+        (
+            self.profiles.iter().map(|p| p.name.clone()).collect(),
+            self.draft
+                .iter()
+                .map(|d| (d.before.id.clone(), d.before.target.clone()))
+                .collect(),
+            self.edit.settings_snapshot(),
+            self.pins.clone(),
+            self.rules_snapshot(),
+        )
     }
     pub fn name(&self, id: &str) -> String {
         catalog::find(id)
@@ -542,8 +618,14 @@ impl App {
                 }
                 self.engine.put("pins", &json!(self.pins))?;
             }
-            "up" => self.move_pin(n, n.saturating_sub(1))?,
-            "down" => self.move_pin(n, n.saturating_add(1))?,
+            "up" => {
+                let i = self.stale_index(arg)?;
+                self.move_pin(i, i.saturating_sub(1))?
+            }
+            "down" => {
+                let i = self.stale_index(arg)?;
+                self.move_pin(i, i.saturating_add(1))?
+            }
             "move" => self.move_pin(n, idx)?,
             "output" => {
                 if let Some(o) = self.outputs.get(idx) {
@@ -576,10 +658,11 @@ impl App {
             }
             "discard" => self.discard(),
             "include" => {
+                let i = self.stale_index(arg)?;
                 if val == "false" {
-                    self.excluded.insert(n);
+                    self.excluded.insert(i);
                 } else {
-                    self.excluded.remove(&n);
+                    self.excluded.remove(&i);
                 }
             }
             "apply" => self.apply(val == "confirmed")?,
@@ -595,7 +678,8 @@ impl App {
                 }
             }
             "reviewProfile" => {
-                if let Some(p) = self.profiles.get(n).cloned() {
+                let i = self.stale_index(arg)?;
+                if let Some(p) = self.profiles.get(i).cloned() {
                     self.profile(p)?
                 }
             }
@@ -629,7 +713,7 @@ impl App {
                 self.suggestion = None;
             }
             "sort" => self.sort = idx == 1,
-            "delete" => self.remove_profile(n)?,
+            "delete" => self.remove_profile(self.stale_index(arg)?)?,
             "import" => {
                 self.engine.import_profile(Path::new(val))?;
                 self.notice = self.t(
@@ -638,7 +722,8 @@ impl App {
                 )
             }
             "export" => {
-                if let Some(p) = self.profiles.get(n) {
+                let i = self.stale_index(arg)?;
+                if let Some(p) = self.profiles.get(i) {
                     self.engine.export_profile(&p.name, Path::new(val), true)?;
                     self.notice = self.t("Profile exported.", "پروفایل صادر شد.")
                 }
@@ -700,6 +785,7 @@ impl App {
             self.notice.clear();
         }
         self.focus.clear();
+        let before = self.list_snapshot();
         let result = self.act(a, val);
         if self.page == "network" && matches!(a, "back" | "forward") {
             self.net.reload();
@@ -707,10 +793,62 @@ impl App {
         if result.is_err() && a == "apply" {
             self.refresh()
         }
-        self.profiles = self.engine.profiles()?;
-        self.runs = self.engine.history()?;
-        self.disabled = self.engine.retention()? == 0;
+        // Reload profiles/history separately from the action result. A
+        // reload failure must not mask a successful action (above all an
+        // Apply the user might otherwise repeat): keep whatever reloaded,
+        // keep the previous copy of whatever did not, and warn in the
+        // notice. Only a failed action itself is reported as an error.
+        let mut reload_error: Option<String> = None;
+        match self.engine.profiles() {
+            Ok(profiles) => self.profiles = profiles,
+            Err(e) => {
+                if reload_error.is_none() {
+                    reload_error = Some(e);
+                }
+            }
+        }
+        match self.engine.history() {
+            Ok(runs) => self.runs = runs,
+            Err(e) => {
+                if reload_error.is_none() {
+                    reload_error = Some(e);
+                }
+            }
+        }
+        match self.engine.retention() {
+            Ok(retention) => self.disabled = retention == 0,
+            Err(e) => {
+                if reload_error.is_none() {
+                    reload_error = Some(e);
+                }
+            }
+        }
+        // Invalidate index actions rendered against the previous lists when
+        // any of them changed, and also when a reload failed: then the true
+        // list state is unknown, so a queued index cannot be trusted.
+        if reload_error.is_some() || self.list_snapshot() != before {
+            self.list_gen = self.list_gen.wrapping_add(1);
+        }
+        // The warning rides on this response only; it is not stored in the
+        // notice, so a later successful refresh does not repeat it.
+        let warning = if result.is_ok() {
+            reload_error.as_ref().map(|e| {
+                format!(
+                    "{} ({})",
+                    self.t(
+                        "Refreshing profiles and history failed, so the list shown may be out of date. The action itself completed; do not repeat it without checking.",
+                        "تازه‌سازی پروفایل‌ها و تاریخچه ناموفق بود؛ فهرست نمایش‌داده‌شده ممکن است به‌روز نباشد. خود عملیات انجام شده است؛ بدون بررسی آن را تکرار نکنید.",
+                    ),
+                    self.local_error(e)
+                )
+            })
+        } else {
+            None
+        };
         let mut view = self.view();
+        if let Some(warning) = warning {
+            view["notice"] = json!(with_warning(&self.notice, &warning));
+        }
         if let Err(e) = result {
             view["error"] = json!(self.local_error(&e))
         }
@@ -729,5 +867,32 @@ impl App {
             _ => "عملیات کامل نشد. عیب‌یابی را بررسی کنید.",
         };
         format!("{reason}\n\u{2066}{e}\u{2069}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn generation_stamped_actions_round_trip() {
+        let action = gen_action("delete", 7, 2);
+        assert_eq!(action, "delete:7:2");
+        let (_, arg) = action.split_once(':').unwrap();
+        assert_eq!(parse_gen_index(arg, 7), Some(2));
+        assert_eq!(gen_action("ed:remove", 1, 0), "ed:remove:1:0");
+    }
+    #[test]
+    fn stale_or_malformed_index_actions_are_rejected() {
+        // Queued against generation 7, executed after the list changed.
+        assert_eq!(parse_gen_index("7:0", 8), None);
+        // Pre-generation format and other malformed arguments never guess.
+        for arg in ["0", "", "x:0", "7:x", "7:", ":0", "7:0:1", "-1:0"] {
+            assert_eq!(parse_gen_index(arg, 7), None, "{arg}");
+        }
+    }
+    #[test]
+    fn refresh_warning_keeps_the_success_notice() {
+        assert_eq!(with_warning("", "warn"), "warn");
+        assert_eq!(with_warning("3 verified.", "warn"), "3 verified.  warn");
     }
 }
