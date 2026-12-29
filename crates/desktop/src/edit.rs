@@ -49,9 +49,6 @@ fn choice(a: &str, label: &str, value: usize, options: Vec<String>) -> Value {
 fn toggle(a: &str, label: &str, value: bool) -> Value {
     json!({"a":a,"label":label,"type":"switch","value":value})
 }
-fn on(s: &str) -> bool {
-    s.eq_ignore_ascii_case("true")
-}
 fn parse_setting(id: &str, s: &str) -> Option<Value> {
     let s = normalize(s);
     let value = match id {
@@ -97,8 +94,25 @@ impl App {
             }),
         }
     }
-    fn save_rules(&mut self, rules: &[Rule]) -> Result<(), String> {
-        self.engine.put(RULES, &json!(rules))
+    /// Atomic read-modify-write of the saved rules: the transform runs on
+    /// the stored value under the writer lock, so a concurrent change is
+    /// never overwritten from a stale snapshot.
+    fn update_rules(
+        &mut self,
+        transform: impl FnOnce(&mut Vec<Rule>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let unreadable = self.t(
+            "Unable to read the saved rules.",
+            "خواندن قوانین ذخیره‌شده ممکن نیست.",
+        );
+        self.engine.update(RULES, |stored| {
+            let mut rules: Vec<Rule> = match stored {
+                None => Vec::new(),
+                Some(v) => serde_json::from_value(v).map_err(|_| unreadable.clone())?,
+            };
+            transform(&mut rules)?;
+            Ok(json!(rules))
+        })
     }
     /// Identity of each saved rule, in order, for list-generation change
     /// detection. `enabled` is excluded so toggling a rule does not
@@ -513,24 +527,12 @@ impl App {
     }
 
     pub fn remove_profile(&mut self, idx: usize) -> Result<(), String> {
-        let name = self
-            .profiles
-            .get(idx)
-            .ok_or("2: Missing profile.")?
-            .name
-            .clone();
-        let mut rules = self.rules()?;
-        let mut changed = false;
-        for rule in rules.iter_mut().filter(|r| r.profile == name) {
-            rule.enabled = false;
-            rule.profile.clear();
-            changed = true;
-        }
-        // Detach rules before deleting. A profile recreated with the same name
-        // must never silently inherit previously enabled rules.
-        if changed {
-            self.save_rules(&rules)?
-        }
+        let Some(name) = self.profiles.get(idx).map(|p| p.name.clone()) else {
+            return self.invalid_value();
+        };
+        // Storage detaches referencing rules in the same transaction, so a
+        // failed delete leaves profile and rules untouched and a recreated
+        // profile never inherits previously enabled rules.
         self.engine.delete_profile(&name)?;
         self.edit.editing = None;
         self.edit.suggestions.retain(|n| n != &name);
@@ -586,7 +588,10 @@ impl App {
                 self.review = false;
             }
             "edit" | "duplicate" => {
-                profile = self.profiles.get(i).ok_or("2: Missing profile.")?.clone();
+                let Some(existing) = self.profiles.get(i).cloned() else {
+                    return self.invalid_value();
+                };
+                profile = existing;
                 if kind == "edit" {
                     old = Some(profile.name.clone())
                 } else {
@@ -603,7 +608,8 @@ impl App {
                     }
                 }
             }
-            _ => {}
+            "new" => {}
+            _ => return self.invalid_value(),
         }
         self.edit.old = old;
         self.edit.name = profile.name;
@@ -638,24 +644,12 @@ impl App {
                 "پروفایلی با این نام وجود دارد.",
             ));
         }
-        let mut rules = self.rules()?;
+        // Storage moves referencing rules to the new name (disabling them
+        // when the profile has no settings) in the same transaction.
         self.engine
             .save_profile(self.edit.old.as_deref(), &profile)?;
-        let old = self.edit.old.replace(profile.name.clone());
+        self.edit.old = Some(profile.name.clone());
         self.edit.name = profile.name.clone();
-        if let Some(old) = old {
-            let mut changed = false;
-            for r in rules.iter_mut().filter(|r| r.profile == old) {
-                r.profile.clone_from(&profile.name);
-                if profile.settings.is_empty() {
-                    r.enabled = false
-                }
-                changed = true;
-            }
-            if changed {
-                self.save_rules(&rules)?
-            }
-        }
         self.edit.editing = None;
         self.suggestion = None;
         self.notice = self.t(
@@ -667,7 +661,7 @@ impl App {
     }
 
     fn rule_action(&mut self, cmd: &str, i: Option<usize>, val: &str) -> Result<(), String> {
-        let mut rules = self.rules()?;
+        let rules = self.rules()?;
         let index = i.unwrap_or(usize::MAX);
         let valid: Vec<_> = self
             .profiles
@@ -699,26 +693,36 @@ impl App {
             }
             "cancelRule" => self.edit.editing = None,
             "deleteRule" => {
-                if index >= rules.len() {
-                    return Err(stale);
-                }
-                rules.remove(index);
-                self.save_rules(&rules)?;
+                let stale = stale.clone();
+                self.update_rules(|rules| {
+                    if index >= rules.len() {
+                        return Err(stale);
+                    }
+                    rules.remove(index);
+                    Ok(())
+                })?;
                 self.edit.editing = None;
                 self.suggestion = None;
                 self.edit.suggestions.clear();
             }
             "toggle" => {
-                let rule = rules.get_mut(index).ok_or(stale)?;
-                if on(val) && !valid.contains(&rule.profile) {
-                    return Err(missing);
-                }
-                rule.enabled = on(val);
-                self.save_rules(&rules)?;
+                // An invalid switch value must not disable the rule.
+                let enabled = self.bool_value(val)?;
+                let stale = stale.clone();
+                let missing = missing.clone();
+                let valid = valid.clone();
+                self.update_rules(|rules| {
+                    let rule = rules.get_mut(index).ok_or(stale)?;
+                    if enabled && !valid.contains(&rule.profile) {
+                        return Err(missing);
+                    }
+                    rule.enabled = enabled;
+                    Ok(())
+                })?;
                 if let Some((Some(edited), form)) = &mut self.edit.editing
                     && *edited == index
                 {
-                    form.enabled = on(val)
+                    form.enabled = enabled
                 }
             }
             "test" => {
@@ -759,12 +763,15 @@ impl App {
                 if !valid.contains(&rule.profile) {
                     return Err(missing);
                 }
-                if let Some(i) = i {
-                    *rules.get_mut(i).ok_or(stale)? = rule
-                } else {
-                    rules.push(rule)
-                }
-                self.save_rules(&rules)?;
+                let stale = stale.clone();
+                self.update_rules(|rules| {
+                    if let Some(i) = i {
+                        *rules.get_mut(i).ok_or(stale)? = rule;
+                    } else {
+                        rules.push(rule);
+                    }
+                    Ok(())
+                })?;
                 self.edit.editing = None;
                 self.notice = self.t(
                     "Rule saved. Changes always require review.",
@@ -772,10 +779,25 @@ impl App {
                 );
             }
             _ => {
+                // Validate enum/bool values before borrowing the form:
+                // an invalid event is not "on battery" and an invalid
+                // switch value is not "disabled".
+                let event_ac = match cmd {
+                    "event" => Some(self.choice_index(val, 2)? == 0),
+                    _ => None,
+                };
+                let enabled = match cmd {
+                    "enabled" => Some(self.bool_value(val)?),
+                    _ => None,
+                };
                 let (_, rule) = self.edit.editing.as_mut().ok_or(stale)?;
                 match cmd {
                     "ruleName" => rule.name = val.to_owned(),
-                    "event" => rule.ac = val == "0",
+                    "event" => {
+                        if let Some(ac) = event_ac {
+                            rule.ac = ac
+                        }
+                    }
                     "target" => {
                         let offset = usize::from(!valid.contains(&rule.profile));
                         let idx = val
@@ -785,8 +807,12 @@ impl App {
                             .ok_or_else(|| missing.clone())?;
                         rule.profile = valid.get(idx).ok_or(missing)?.clone();
                     }
-                    "enabled" => rule.enabled = on(val),
-                    _ => return Err("2: Unknown rule action.".into()),
+                    "enabled" => {
+                        if let Some(enabled) = enabled {
+                            rule.enabled = enabled
+                        }
+                    }
+                    _ => return self.invalid_value(),
                 }
             }
         }
@@ -794,9 +820,9 @@ impl App {
     }
 
     pub fn editor(&mut self, action: &str, val: &str) -> Result<(), String> {
-        let a = action
-            .strip_prefix("ed:")
-            .ok_or("2: Unknown editor action.")?;
+        let Some(a) = action.strip_prefix("ed:") else {
+            return self.invalid_value();
+        };
         let (cmd, arg) = a.split_once(':').unwrap_or((a, ""));
         // Index actions carry the list generation they were rendered with
         // (`ed:remove:{gen}:{i}`); a stale one is rejected rather than
@@ -827,6 +853,9 @@ impl App {
             "cancel" => self.go("profiles"),
             "save" => self.save_form()?,
             "add" => {
+                if catalog::find(arg).is_none() {
+                    return self.invalid_value();
+                }
                 let ob = self.observed(arg).ok_or("3: No reading.")?;
                 if !self
                     .edit
@@ -843,7 +872,10 @@ impl App {
                 }
             }
             "value" => {
-                let item = self.edit.settings.get_mut(i).ok_or("2: Missing setting.")?;
+                if i >= self.edit.settings.len() {
+                    return self.invalid_value();
+                }
+                let item = &mut self.edit.settings[i];
                 if let Some(v) = parse_setting(&item.id, val) {
                     item.value = v;
                     self.edit.invalid.remove(&i);
@@ -856,13 +888,18 @@ impl App {
                 }
             }
             "mode" => {
-                let item = self
+                // Only the two rendered choices are valid; anything
+                // else is rejected instead of becoming "lines, 1".
+                let page = self.choice_index(val, 2)? == 1;
+                let Some(item) = self
                     .edit
                     .settings
                     .get_mut(i)
                     .filter(|s| s.id == "mouse.lines")
-                    .ok_or("2: Missing setting.")?;
-                item.value = if val == "1" {
+                else {
+                    return self.invalid_value();
+                };
+                item.value = if page {
                     json!({"mode":"page"})
                 } else {
                     json!({"mode":"lines","count":1})
@@ -871,7 +908,7 @@ impl App {
             }
             "remove" => {
                 if i >= self.edit.settings.len() {
-                    return Err("2: Missing setting.".into());
+                    return self.invalid_value();
                 }
                 self.edit.settings.remove(i);
                 self.edit.invalid = std::mem::take(&mut self.edit.invalid)

@@ -17,6 +17,12 @@ use std::{
 const MAX_KV_KEY_CHARS: usize = 128;
 const MAX_KV_VALUE_BYTES: usize = 256 * 1024;
 const MAX_PROFILES: usize = 256;
+/// Automation rules live in kv as a JSON array of
+/// `{name, profile, ac, enabled}` objects referencing a profile by its exact
+/// stored name (see the desktop editor's `Rule`). Renaming or deleting a
+/// profile rewrites those references in the same transaction, so a profile
+/// and the rules pointing at it can never be left half-updated.
+const RULES_KEY: &str = "automations";
 
 pub struct Store {
     db: Db,
@@ -127,7 +133,7 @@ impl Store {
             .map(decode)
             .transpose()
     }
-    pub fn put(&self, key: &str, value: &Value) -> Result<(), String> {
+    fn validate_kv(key: &str, value: &Value) -> Result<String, String> {
         if key.is_empty()
             || key.chars().count() > MAX_KV_KEY_CHARS
             || key.chars().any(char::is_control)
@@ -138,9 +144,102 @@ impl Store {
         if body.len() > MAX_KV_VALUE_BYTES {
             return Err("2: Local data value is too large.".into());
         }
+        Ok(body)
+    }
+    pub fn put(&self, key: &str, value: &Value) -> Result<(), String> {
+        let body = Self::validate_kv(key, value)?;
         let _guard = self.lock()?;
+        // A single statement is already atomic in SQLite.
         self.db
             .execute("INSERT OR REPLACE INTO kv VALUES(?1,?2)", &[key, &body])
+    }
+    /// Atomic read-modify-write of one kv value: the current value is read,
+    /// transformed and replaced under the writer lock inside one SQLite
+    /// transaction. This is the all-or-nothing path for collections stored
+    /// as a single kv value (automation rules save/update/delete): a
+    /// separate get-then-put can silently overwrite a concurrent change,
+    /// and an error from `update` (or a corrupt stored value, which is
+    /// never silently overwritten) leaves the stored value untouched.
+    /// `update` runs while the writer lock and transaction are held, so it
+    /// must be a pure, fast transform and must not call back into the store.
+    pub fn update(
+        &self,
+        key: &str,
+        update: impl FnOnce(Option<Value>) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        // Validate the key before taking the lock; the value is validated
+        // once the transform has produced it.
+        Self::validate_kv(key, &Value::Null)?;
+        let _guard = self.lock()?;
+        self.db.transaction(|| {
+            let current = self.get(key)?;
+            let body = Self::validate_kv(key, &update(current)?)?;
+            self.db
+                .execute("INSERT OR REPLACE INTO kv VALUES(?1,?2)", &[key, &body])
+        })
+    }
+    /// Point every automation rule referencing `from` (the profile's exact
+    /// stored name) at `to`, or detach it (`profile` cleared) when `to` is
+    /// `None`; `disable` also switches such rules off. Must be called
+    /// inside a transaction: unreadable rules fail the whole operation and
+    /// roll the profile change back with them, instead of leaving rules
+    /// pointing at a renamed or deleted profile. Rules are only rewritten
+    /// when a reference actually changes, and unknown fields are preserved.
+    fn rewrite_rule_references(
+        &self,
+        from: &str,
+        to: Option<&str>,
+        disable: bool,
+    ) -> Result<(), String> {
+        let Some(raw) = self
+            .db
+            .query("SELECT body FROM kv WHERE key=?1", &[RULES_KEY])?
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let corrupt = || {
+            "Unable to read the saved rules. Back up the data folder before restoring it."
+                .to_string()
+        };
+        let mut rules: Value = serde_json::from_str(&raw).map_err(|_| corrupt())?;
+        let entries = rules.as_array_mut().ok_or_else(corrupt)?;
+        let mut changed = false;
+        for entry in entries {
+            let rule = entry.as_object_mut().ok_or_else(corrupt)?;
+            // Same shape the desktop editor requires; a malformed entry
+            // anywhere blocks the operation rather than being rewritten.
+            if !rule.get("name").is_some_and(Value::is_string)
+                || !rule.get("ac").is_some_and(Value::is_boolean)
+                || !rule.get("enabled").is_some_and(Value::is_boolean)
+            {
+                return Err(corrupt());
+            }
+            let Some(profile) = rule.get("profile").and_then(Value::as_str) else {
+                return Err(corrupt());
+            };
+            if profile != from {
+                continue;
+            }
+            let target = to.unwrap_or_default();
+            if profile != target {
+                rule.insert("profile".into(), Value::String(target.to_owned()));
+                changed = true;
+            }
+            if disable && rule["enabled"] != Value::Bool(false) {
+                rule.insert("enabled".into(), Value::Bool(false));
+                changed = true;
+            }
+        }
+        if changed {
+            let body = Self::validate_kv(RULES_KEY, &rules)?;
+            self.db.execute(
+                "INSERT OR REPLACE INTO kv VALUES(?1,?2)",
+                &[RULES_KEY, &body],
+            )?;
+        }
+        Ok(())
     }
     /// One corrupt row must not hide every good profile. Corrupt rows are
     /// skipped here and counted by corrupt_rows() so callers can warn;
@@ -205,45 +304,69 @@ impl Store {
         validate_profile(&profile, false)?;
         Ok(profile)
     }
+    /// Create a profile, or replace/rename the `old` one. All-or-nothing:
+    /// the profile row and any automation rules referencing the old name
+    /// change in one transaction under the writer lock, so a duplicate
+    /// name, the profile cap or unreadable rules leave both untouched.
+    /// Rules follow a rename, and are switched off when the saved profile
+    /// has no settings left to suggest.
     pub fn save_profile(&self, old: Option<&str>, profile: &Profile) -> Result<(), String> {
         validate_profile(profile, false)?;
         let key = normalize(&profile.name);
         let mut profile = profile.clone();
         profile.name = profile.name.trim().to_owned();
+        let body = encode(&profile)?;
         let _guard = self.lock()?;
         self.db.transaction(|| {
-            if let Some(old) = old {
-                self.profile(old)?;
-                self.db
-                    .execute("DELETE FROM profiles WHERE key=?1", &[&normalize(old)])?;
-            }
-            if !self
-                .db
-                .query("SELECT key FROM profiles WHERE key=?1", &[&key])?
-                .is_empty()
+            // The exact stored name is what rules reference; `old` itself
+            // may differ in case or spacing.
+            let previous = old.map(|old| self.profile(old)).transpose()?;
+            let replacing_self = old.is_some_and(|old| normalize(old) == key);
+            if !replacing_self
+                && !self
+                    .db
+                    .query("SELECT key FROM profiles WHERE key=?1", &[&key])?
+                    .is_empty()
             {
                 return Err("2: A profile with this name already exists.".into());
             }
             let count = self.db.query("SELECT COUNT(*) FROM profiles", &[])?;
-            if count
+            let count = count
                 .first()
                 .and_then(|n| n.parse::<usize>().ok())
-                .unwrap_or(0)
-                >= MAX_PROFILES
-            {
+                .unwrap_or(0);
+            // The cap applies to the count once a replaced profile is gone.
+            if count - usize::from(previous.is_some()) >= MAX_PROFILES {
                 return Err("2: Too many profiles.".into());
             }
-            self.db.execute(
-                "INSERT INTO profiles VALUES(?1,?2)",
-                &[&key, &encode(&profile)?],
-            )
+            if let Some(old) = old {
+                self.db
+                    .execute("DELETE FROM profiles WHERE key=?1", &[&normalize(old)])?;
+            }
+            self.db
+                .execute("INSERT INTO profiles VALUES(?1,?2)", &[&key, &body])?;
+            if let Some(previous) = previous {
+                self.rewrite_rule_references(
+                    &previous.name,
+                    Some(&profile.name),
+                    profile.settings.is_empty(),
+                )?;
+            }
+            Ok(())
         })
     }
+    /// Delete a profile and detach (and switch off) automation rules
+    /// referencing it in the same transaction, so a profile recreated with
+    /// the same name can never silently inherit previously enabled rules,
+    /// and a failure leaves the profile and its rules exactly as they were.
     pub fn delete_profile(&self, name: &str) -> Result<(), String> {
         let _guard = self.lock()?;
-        self.profile(name)?;
-        self.db
-            .execute("DELETE FROM profiles WHERE key=?1", &[&normalize(name)])
+        self.db.transaction(|| {
+            let existing = self.profile(name)?;
+            self.db
+                .execute("DELETE FROM profiles WHERE key=?1", &[&normalize(name)])?;
+            self.rewrite_rule_references(&existing.name, None, true)
+        })
     }
     pub fn export_profile(&self, name: &str, path: &Path, overwrite: bool) -> Result<(), String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
@@ -405,6 +528,203 @@ mod tests {
         let before = store.epoch().unwrap();
         store.set_retention(30).unwrap(); // same as default
         assert_eq!(store.epoch().unwrap(), before + 1);
+    }
+    fn profile_with_setting(name: &str) -> Profile {
+        Profile {
+            name: name.into(),
+            settings: vec![domain::Setting {
+                id: "mouse.speed".into(),
+                target: "user".into(),
+                value: json!(10),
+            }],
+        }
+    }
+    #[test]
+    fn rename_and_delete_rewrite_rules_in_the_same_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .save_profile(None, &profile_with_setting("One"))
+            .unwrap();
+        store
+            .put(
+                RULES_KEY,
+                &json!([
+                    {"name":"r1","profile":"One","ac":true,"enabled":true,"extra":"keep"},
+                    {"name":"r2","profile":"Other","ac":false,"enabled":true}
+                ]),
+            )
+            .unwrap();
+        // `old` may differ in case from the exact name rules reference.
+        store
+            .save_profile(Some("one"), &profile_with_setting("Uno"))
+            .unwrap();
+        let rules = store.get(RULES_KEY).unwrap().unwrap();
+        assert_eq!(rules[0]["profile"], "Uno");
+        assert_eq!(rules[0]["enabled"], true);
+        assert_eq!(rules[0]["extra"], "keep");
+        assert_eq!(rules[1]["profile"], "Other");
+        // Emptying the profile switches its rules off, still atomically.
+        store
+            .save_profile(
+                Some("Uno"),
+                &Profile {
+                    name: "Uno".into(),
+                    settings: Vec::new(),
+                },
+            )
+            .unwrap();
+        let rules = store.get(RULES_KEY).unwrap().unwrap();
+        assert_eq!(rules[0]["profile"], "Uno");
+        assert_eq!(rules[0]["enabled"], false);
+        // Deleting detaches and disables, even via a case variant.
+        let mut rules = rules;
+        rules[0]["enabled"] = json!(true);
+        store.put(RULES_KEY, &rules).unwrap();
+        store.delete_profile("UNO").unwrap();
+        assert!(store.profiles().unwrap().is_empty());
+        let rules = store.get(RULES_KEY).unwrap().unwrap();
+        assert_eq!(rules[0]["profile"], "");
+        assert_eq!(rules[0]["enabled"], false);
+        assert_eq!(rules[1]["profile"], "Other");
+        assert_eq!(rules[1]["enabled"], true);
+    }
+    #[test]
+    fn corrupt_rule_entry_rolls_back_rename_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .save_profile(None, &profile_with_setting("One"))
+            .unwrap();
+        // The first entry would be rewritten; the corrupt second entry
+        // fails mid-operation, after the profile row has been replaced.
+        let rules = json!([
+            {"name":"r1","profile":"One","ac":true,"enabled":true},
+            {"name":"bad","profile":42,"ac":true,"enabled":true}
+        ]);
+        store.put(RULES_KEY, &rules).unwrap();
+        assert!(
+            store
+                .save_profile(Some("One"), &profile_with_setting("Uno"))
+                .unwrap_err()
+                .contains("saved rules")
+        );
+        assert_eq!(store.profiles().unwrap()[0].name, "One");
+        assert_eq!(store.get(RULES_KEY).unwrap(), Some(rules.clone()));
+        assert!(store.delete_profile("One").is_err());
+        assert_eq!(store.profiles().unwrap()[0].name, "One");
+        assert_eq!(store.get(RULES_KEY).unwrap(), Some(rules));
+        // Unparseable rules are likewise never silently overwritten.
+        store
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO kv VALUES('automations','not json')",
+                &[],
+            )
+            .unwrap();
+        assert!(store.delete_profile("One").is_err());
+        assert_eq!(store.profiles().unwrap()[0].name, "One");
+        assert_eq!(
+            store
+                .db
+                .query("SELECT body FROM kv WHERE key='automations'", &[])
+                .unwrap(),
+            ["not json"]
+        );
+    }
+    #[test]
+    fn duplicate_rename_leaves_profile_and_rules_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store
+            .save_profile(None, &profile_with_setting("One"))
+            .unwrap();
+        store
+            .save_profile(None, &profile_with_setting("Two"))
+            .unwrap();
+        let rules = json!([{"name":"r1","profile":"One","ac":true,"enabled":true}]);
+        store.put(RULES_KEY, &rules).unwrap();
+        assert!(
+            store
+                .save_profile(Some("One"), &profile_with_setting("two"))
+                .unwrap_err()
+                .starts_with("2:")
+        );
+        let names: Vec<_> = store
+            .profiles()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["One", "Two"]);
+        assert_eq!(store.get(RULES_KEY).unwrap(), Some(rules));
+    }
+    #[test]
+    fn update_is_an_atomic_read_modify_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let other = Store::open(dir.path()).unwrap();
+        store
+            .put(
+                RULES_KEY,
+                &json!([
+                    {"name":"r1","profile":"One","ac":true,"enabled":true},
+                    {"name":"r2","profile":"Two","ac":false,"enabled":false}
+                ]),
+            )
+            .unwrap();
+        // Deleting a rule transforms the value read under the lock.
+        store
+            .update(RULES_KEY, |current| {
+                let mut rules = current.unwrap();
+                rules.as_array_mut().unwrap().remove(0);
+                Ok(rules)
+            })
+            .unwrap();
+        let remaining = store.get(RULES_KEY).unwrap().unwrap();
+        assert_eq!(remaining.as_array().unwrap().len(), 1);
+        assert_eq!(remaining[0]["name"], "r2");
+        // A failing transform, an oversized result and a corrupt stored
+        // value all leave the stored value exactly as it was.
+        assert!(
+            store
+                .update(RULES_KEY, |_| Err("2: Rule changed.".into()))
+                .is_err()
+        );
+        assert!(
+            store
+                .update(RULES_KEY, |_| Ok(json!("x".repeat(MAX_KV_VALUE_BYTES))))
+                .is_err()
+        );
+        assert_eq!(store.get(RULES_KEY).unwrap(), Some(remaining));
+        store
+            .db
+            .execute("INSERT INTO kv VALUES('broken','not json')", &[])
+            .unwrap();
+        assert!(store.update("broken", |_| Ok(json!([]))).is_err());
+        assert_eq!(
+            store
+                .db
+                .query("SELECT body FROM kv WHERE key='broken'", &[])
+                .unwrap(),
+            ["not json"]
+        );
+        // A missing key is created from None, and the writer lock applies.
+        store
+            .update("pins", |current| {
+                assert_eq!(current, None);
+                Ok(json!([]))
+            })
+            .unwrap();
+        assert_eq!(store.get("pins").unwrap(), Some(json!([])));
+        let guard = store.lock().unwrap();
+        assert!(
+            other
+                .update(RULES_KEY, |current| Ok(current.unwrap()))
+                .unwrap_err()
+                .starts_with("4:")
+        );
+        drop(guard);
     }
     #[test]
     fn lock_wait_waits_for_holder_then_succeeds() {

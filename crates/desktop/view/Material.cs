@@ -90,8 +90,8 @@ public partial class View {
             return;
         }
         var values = Obj(look,"glass") ?? look;
-        optics = new float[] { I(values,"frost",52), I(values,"tint",50),
-                               I(values,"refraction",67), I(values,"saturation",62) };
+        optics = new float[] { Clamp(I(values,"frost",52),0,100), Clamp(I(values,"tint",50),0,100),
+                               Clamp(I(values,"refraction",67),0,100), Clamp(I(values,"saturation",62),0,100) };
         string signature = string.Join(",", optics) + dark;
         if (failedGlass == signature) {
             Frame("solid");

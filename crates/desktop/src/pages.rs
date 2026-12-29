@@ -34,7 +34,7 @@ fn direct_in(category: &str) -> impl Iterator<Item = &'static str> {
         .filter(move |e| e.kind == "direct" && e.category == category)
         .map(|e| e.id)
 }
-fn direct_categories() -> Vec<&'static str> {
+pub(crate) fn direct_categories() -> Vec<&'static str> {
     let mut sections = Vec::new();
     for e in catalog::entries().iter().filter(|e| e.kind == "direct") {
         if !sections.contains(&e.category) {

@@ -36,6 +36,9 @@ public partial class View {
   if(overlay!=null&&origin is FrameworkElement)focusKeys.TryGetValue((FrameworkElement)origin,out restore);
   if(restore==null&&current!=null)focusKeys.TryGetValue(current,out restore);
   string fallbackFocus=pendingFocusKey;pendingFocusKey=null;
+  bool history=historyRestore;historyRestore=false;
+  bool freshNotice=noticeFresh;noticeFresh=false;
+  if(restore!=null&&previousPage!=""&&oldPage==page)pageFocus[previousPage]=restore;
   string savedQuery=searchBox==null?null:searchBox.Text;
   D modal=Obj(data,"modal");
   // This render uses the latest response, so it supersedes any look/power
@@ -43,8 +46,10 @@ public partial class View {
   // dismissal does not schedule that stale render again.
   renderDeferred=false;
   if(overlay!=null)Dismiss(false);
-  finishes.Clear();StyleView();
-  tags.Clear();focusKeys.Clear();focusCounts.Clear();anchors.Clear();regions.Clear();submit=null;reviewScroll=null;
+  StyleView();
+  tags.Clear();focusKeys.Clear();focusBaseKeys.Clear();focusCounts.Clear();
+  automationCounts.Clear();automationBaseIds.Clear();
+  anchors.Clear();regions.Clear();submit=null;reviewScroll=null;
   mutatingControls.Clear();lockedState.Clear();visibleFields.Clear();
   // Unfinished edits survive a background refresh of the same page, but
   // row ids are reused between pages/items, so leaving the page drops
@@ -53,11 +58,16 @@ public partial class View {
   var newFrame=new DockPanel();frame=newFrame;
   Docked(frame,Toolbar(),Dock.Top);
   body=GridOf(248,-1);frame.Children.Add(body);sidebar=Navigation();Put(body,sidebar);
-  var surface=new DockPanel();pane=new Border{Child=surface,CornerRadius=new CornerRadius(12),BorderThickness=new Thickness(1),BorderBrush=Finish("edge")};Put(body,pane,1);
+  // Grid rows, added in reading order, so Tab reaches the workspace
+  // before the status bar in both directions (dock-fill order would
+  // put the status action first).
+  var surface=new Grid();surface.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+  surface.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  pane=new Border{Child=surface,CornerRadius=new CornerRadius(12),BorderThickness=new Thickness(1),BorderBrush=Finish("edge")};Put(body,pane,1);
   workspace=GridOf(-1,0);content=new DockPanel();Put(workspace,content);
   var main=new StackPanel{MaxWidth=960};
   var header=new WrapPanel{VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Right};
-  foreach(D spec in A(data,"actions"))header.Children.Add(ButtonFor(spec));
+  foreach(D spec in Dicts(data,"actions"))header.Children.Add(ButtonFor(spec));
   var head=GridOf(-1,0);var title=Txt(S(data,"title"),20,"ink",true);
   var heading=new DockPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,10,0)};
   if(page=="home")Docked(heading,Brand(),Dock.Left);
@@ -70,13 +80,14 @@ public partial class View {
   Action<double> sizeHead=w=>{
    bool narrow=w<headWidth;
    Grid.SetColumn(header,narrow?0:1);Grid.SetRow(header,narrow?1:0);
-   header.HorizontalAlignment=narrow?HorizontalAlignment.Left:HorizontalAlignment.Right;
+   header.HorizontalAlignment=narrow?(fa?HorizontalAlignment.Right:HorizontalAlignment.Left)
+    :(fa?HorizontalAlignment.Left:HorizontalAlignment.Right);
    header.Margin=new Thickness(0,narrow&&header.Children.Count>0?8:0,0,0);
    header.MaxWidth=Math.Max(100,w);
   };
   sizeHead(0);head.SizeChanged+=(o,e)=>sizeHead(e.NewSize.Width);
   head.MinHeight=36;main.Children.Add(head);
-  var groups=A(data,"groups").Cast<D>().ToList();
+  var groups=Dicts(data,"groups");
   if(!groups.Any(x=>S(x,"special")=="tests"))StopInternetChecks();
   if(!groups.Any(x=>S(x,"special")=="chart"))StopMeter();
   foreach(D g in groups){if(g.ContainsKey("special"))Special(main,g);else Group(main,g);}
@@ -84,9 +95,28 @@ public partial class View {
   inspector=null;
   if(B(data,"review")){inspector=Review(Obj(data,"diff"));Put(workspace,inspector,1);regions.Add(inspector);if(!oldReview)Fade(inspector);}
   PruneInvalid();ValidationChanged();
-  var bottom=new DockPanel{MinHeight=32,Margin=new Thickness(16,0,10,0)};
-  int count=I(data,"count");
-  string status=error!=""?error:S(data,"notice");
+  var bottom=GridOf(0,-1,0);bottom.MinHeight=32;bottom.Margin=new Thickness(16,0,10,0);
+  int count=Math.Max(0,I(data,"count"));
+  string scope=ScopeOf(data);
+  bool scopedError=error!=""&&(errorScope==""||errorScope==scope);
+  string rawNotice=S(data,"notice"),notice="";
+  if(rawNotice!=""){
+   // The same notice text repeated by a background/history response on
+   // a different page is deferred news, not that page's notice. A fresh
+   // action response carrying it on its landing page is that page's own.
+   if(freshNotice||rawNotice!=noticeText||noticeScope==""||noticeScope==scope){
+    notice=rawNotice;noticeText=rawNotice;noticeScope=scope;
+   }
+  }else if(history&&noticeText!=""&&noticeScope==scope){
+   // Back/Forward restores the page's notice even when the history
+   // response itself does not repeat it.
+   notice=noticeText;
+  }else if(!history){noticeText="";noticeScope="";}
+  string status=scopedError?error:notice;
+  if(status!=""){
+   string key=scope+"|"+status;
+   if(announcedNotice!=key){announcedNotice=key;if(modal==null)Announce(status,scopedError);}
+  }else if(error==""&&rawNotice=="")announcedNotice="";
   if(status=="")status=count>0?String.Format(T(count==1?"{0} pending change":"{0} pending changes","{0} تغییر در انتظار"),count):T("No pending changes","تغییری در انتظار نیست");
   string next=count>0?"review":B(data,"undoable")?"undoLast":"refresh";
   string action=count>0?T("Review changes","مرور تغییرات"):B(data,"undoable")?T("Review undo","مرور بازگشت"):T("Refresh","تازه‌خوانی");
@@ -97,15 +127,21 @@ public partial class View {
   symbol.Margin=new Thickness(0,0,7,0);Docked(nextAction,symbol,Dock.Left);
   nextAction.Children.Add(Txt(action,12,count>0?"accent":"muted",count>0));
   act.Content=nextAction;act.MinHeight=26;act.Margin=new Thickness(1);act.MaxWidth=160;
-  Docked(bottom,act,Dock.Right);regions.Add(act);
-  var msg=Txt(status,12,error!=""?"error":count>0?"accent":"muted",count>0);
+  regions.Add(act);
+  var msg=Txt(status,12,scopedError?"error":count>0?"accent":"muted",count>0);
   msg.MaxHeight=62;msg.ToolTip=status;msg.TextTrimming=TextTrimming.CharacterEllipsis;
+  AutomationProperties.SetLiveSetting(msg,scopedError?AutomationLiveSetting.Assertive:AutomationLiveSetting.Polite);
+  SetAutomationId(msg,"status.message");
   if(count>0){msg.Cursor=Cursors.Hand;msg.MouseLeftButtonUp+=delegate{Send("review");};}
-  var stateGlyph=Glyph(error!=""?"\uE783":count>0?"\uE70F":"\uE73E",13,error!=""?"error":count>0?"accent":"muted");
-  stateGlyph.Margin=new Thickness(0,0,8,0);Docked(bottom,stateGlyph,Dock.Left);bottom.Children.Add(msg);
-  Docked(surface,new Border{Child=bottom,BorderThickness=new Thickness(0,1,0,0),BorderBrush=C("line")},Dock.Bottom);
+  var stateGlyph=Glyph(scopedError?"\uE783":count>0?"\uE70F":"\uE73E",13,scopedError?"error":count>0?"accent":"muted");
+  stateGlyph.Margin=new Thickness(0,0,8,0);
+  Put(bottom,stateGlyph);Put(bottom,msg,1);Put(bottom,act,2);
   surface.Children.Add(workspace);
-  root.Children.Clear();BackgroundLight();root.Children.Add(frame);UpdateWashes(glassRunning);ResizeView();
+  var statusBar=new Border{Child=bottom,BorderThickness=new Thickness(0,1,0,0),BorderBrush=C("line")};
+  Grid.SetRow(statusBar,1);surface.Children.Add(statusBar);
+  root.Children.Clear();BackgroundLight();root.Children.Add(frame);
+  if(announcer!=null)root.Children.Add(announcer);
+  UpdateWashes(glassRunning);ResizeView();
   if(oldPage!=page)Fade(main);
   previousPage=page;
   Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(delegate{
@@ -113,35 +149,45 @@ public partial class View {
    sideScroll.ScrollToVerticalOffset(sy);
    if(reviewScroll!=null&&oldReview)reviewScroll.ScrollToVerticalOffset(ry);
    if(offsets.ContainsKey(page))mainScroll.ScrollToVerticalOffset(offsets[page]);
-   if(modal!=null){Dialog(S(modal,"title"),S(modal,"message")+(error==""?"":"\n"+error),A(modal,"actions").Cast<D>(),A(modal,"fields").Cast<D>());return;}
+   if(modal!=null){Dialog(S(modal,"title"),S(modal,"message")+(scopedError?"\n"+error:""),Dicts(modal,"actions"),Dicts(modal,"fields"));return;}
    if(savedQuery!=null){OpenSearch(savedQuery);return;}
    if(overlay!=null)return;
    if(inspector!=null&&!oldReview){FocusControl(inspector);return;}
    if(anchors.ContainsKey(focus)){
     var el=anchors[focus];el.BringIntoView();FocusControl(el);
-   }else if(restore!=null&&tags.ContainsKey(restore)&&oldPage==page)FocusControl(tags[restore]);
+   }else if(history&&pageFocus.ContainsKey(page)&&tags.ContainsKey(pageFocus[page]))FocusControl(tags[pageFocus[page]]);
+   else if(restore!=null&&tags.ContainsKey(restore)&&oldPage==page)FocusControl(tags[restore]);
    else if(fallbackFocus!=null&&tags.ContainsKey(fallbackFocus)&&oldPage==page)FocusControl(tags[fallbackFocus]);
    else if(oldReview&&inspector==null)FocusControl(act);
   }));
  }
  Border Review(D diff){
-  var dock=new DockPanel{Margin=new Thickness(18,18,18,14)};
-  var top=new DockPanel();var close=ButtonFor(Spec("closeReview",T("Close review","بستن مرور"),"\uE711"));
-  Docked(top,close,Dock.Right);top.Children.Add(Txt(T("Review changes","مرور تغییرات"),20,"ink",true));Docked(dock,top,Dock.Top);
-  var name=Txt(S(diff,"name"),13,"muted");name.Margin=new Thickness(0,8,0,18);Docked(dock,name,Dock.Top);
+  if(diff==null)diff=new D();
+  // Rows in reading order: heading, name, items, then footer actions,
+  // so Tab does not reach Discard/Apply before the item checks.
+  var dock=new Grid{Margin=new Thickness(18,18,18,14)};
+  dock.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  dock.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  dock.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+  dock.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  var top=new DockPanel();var close=ButtonFor(Spec("closeReview",T("Close review","بستن مرور"),"\uE711"),"",S(diff,"name"));
+  Docked(top,close,Dock.Right);top.Children.Add(Txt(T("Review changes","مرور تغییرات"),20,"ink",true));dock.Children.Add(top);
+  var name=Txt(S(diff,"name"),13,"muted");name.Margin=new Thickness(0,8,0,18);
+  Grid.SetRow(name,1);dock.Children.Add(name);
   var footer=new StackPanel();
   var note=Txt(T("Nothing has been applied yet.","هنوز هیچ تغییری اعمال نشده است."),12,"muted");note.Margin=new Thickness(0,8,0,8);footer.Children.Add(note);
-  var buttons=new WrapPanel();buttons.Children.Add(ButtonFor(Spec("discard",T("Discard","کنار گذاشتن"))));
-  submit=ButtonFor(Obj(diff,"apply"));submit.MinWidth=123;buttons.Children.Add(submit);footer.Children.Add(buttons);ValidationChanged();
-  Docked(dock,footer,Dock.Bottom);
+  var buttons=new WrapPanel{HorizontalAlignment=fa?HorizontalAlignment.Right:HorizontalAlignment.Left};
+  buttons.Children.Add(ButtonFor(Spec("discard",T("Discard","کنار گذاشتن")),"",S(diff,"name")));
+  submit=ButtonFor(Obj(diff,"apply"),"",S(diff,"name"));submit.MinWidth=123;buttons.Children.Add(submit);footer.Children.Add(buttons);ValidationChanged();
   var rows=new StackPanel();
   var comparisons=new List<Action<bool>>();
   var header=GridOf(-1,70,58);header.Margin=new Thickness(0,0,0,10);
   Put(header,Txt(T("Setting","تنظیم"),12,"muted"));Put(header,Txt(T("Current","فعلی"),12,"muted"),1);Put(header,Txt(T("New","پیشنهاد"),12,"muted"),2);
   rows.Children.Add(header);
-  foreach(D r in A(diff,"items")){
+  int itemIndex=0;
+  foreach(D r in Dicts(diff,"items")){
    var row=new StackPanel();var line=GridOf(31,-1,70,58);
-   var check=Field(Obj(r,"check"),"check");Put(line,check);
+   var check=Field(Obj(r,"check"),"review."+itemIndex++,S(r,"title"));Put(line,check);
    var label=Txt(S(r,"title"),13);label.Margin=new Thickness(3,0,4,0);Put(line,label,1);
    var before=Txt(S(r,"old"),13,"muted");
    var after=Txt(S(r,"new"),13,B(r,"risk")?"warning":"accent",true);
@@ -166,7 +212,7 @@ public partial class View {
    if(S(r,"sub")!=""){var sub=Txt(S(r,"sub"),12,"muted");sub.Margin=new Thickness(31,2,0,0);row.Children.Add(sub);}
    rows.Children.Add(new Border{MinHeight=60,Padding=new Thickness(0,10,0,9),BorderThickness=new Thickness(0,1,0,0),BorderBrush=C("line"),Child=row});
   }
-  foreach(object warning in A(diff,"warnings")){var w=Txt(warning.ToString(),12,"warning");w.Margin=new Thickness(0,12,0,0);rows.Children.Add(w);}
+  foreach(string warning in Strings(diff,"warnings")){var w=Txt(warning,12,"warning");w.Margin=new Thickness(0,12,0,0);rows.Children.Add(w);}
   bool isTight=false;
   Action adapt=()=>{
    bool tight=ActualWidth<480||rows.ActualWidth<262*scale;
@@ -175,7 +221,8 @@ public partial class View {
    foreach(var swap in comparisons)swap(tight);
   };
   rows.SizeChanged+=(o,e)=>adapt();
-  reviewScroll=Scroll(rows);dock.Children.Add(reviewScroll);
+  reviewScroll=Scroll(rows);Grid.SetRow(reviewScroll,2);dock.Children.Add(reviewScroll);
+  Grid.SetRow(footer,3);dock.Children.Add(footer);
   return new Border{Child=dock,BorderBrush=C("line"),BorderThickness=new Thickness(1,0,0,0)};
  }
 }

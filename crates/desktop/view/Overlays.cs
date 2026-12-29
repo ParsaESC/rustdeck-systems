@@ -14,6 +14,8 @@ public partial class View {
  Grid overlay;
  TextBox searchBox;
  StackPanel hits;
+ TextBlock searchStatus;
+ DispatcherTimer searchTimer;
  volatile int searchSeq;
  List<Button> results=new List<Button>();
  int chosen,remembered;
@@ -26,7 +28,10 @@ public partial class View {
  void Dismiss(bool focus=true){
   if(overlay==null)return;
   if(origin is FrameworkElement){string key;if(focusKeys.TryGetValue((FrameworkElement)origin,out key))pendingFocusKey=key;}
-  root.Children.Remove(overlay);overlay=null;frame.IsEnabled=true;searchBox=null;results.Clear();searchSeq++;
+  if(searchTimer!=null)searchTimer.Stop();
+  work.Drop("search");
+  UnregisterTree(overlay);
+  root.Children.Remove(overlay);overlay=null;frame.IsEnabled=true;searchBox=null;searchStatus=null;hits=null;results.Clear();searchSeq++;
   if(focus&&origin!=null)Keyboard.Focus(origin);origin=null;
   // A close deferred while busy may have been waiting only on this layer.
   if(focus)CheckClosePending();
@@ -53,13 +58,28 @@ public partial class View {
   overlay.MouseLeftButtonDown+=(o,e)=>{if(e.OriginalSource==overlay)CancelLayer();};
  }
  void Dialog(string title,string message,IEnumerable<D> buttons,IEnumerable<D> fields){
-  var layout=new DockPanel();var head=Txt(title,20,"ink",true);head.Margin=new Thickness(0,0,0,12);Docked(layout,head,Dock.Top);
-  var footer=new WrapPanel{Margin=new Thickness(0,16,0,0),HorizontalAlignment=HorizontalAlignment.Right};Button first=null;
-  foreach(D b in buttons){var button=ButtonFor(b);if(first==null)first=button;footer.Children.Add(button);}
-  Docked(layout,footer,Dock.Bottom);
+  // Reading order in the tree (heading, fields, actions) is Tab order
+  // in both directions; dock-fill order put the actions first.
+  var layout=new Grid();
+  layout.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+  layout.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  var head=Txt(title,20,"ink",true);head.Margin=new Thickness(0,0,0,12);layout.Children.Add(head);
   var body=new StackPanel();body.Children.Add(Txt(message));
-  if(fields!=null)foreach(D field in fields){body.Children.Add(Txt(S(field,"label"),12,"muted"));body.Children.Add(Field(field,S(field,"a")));}
-  layout.Children.Add(Scroll(body));Layer(layout,500,false);if(first!=null)first.Focus();
+  FrameworkElement firstField=null;int fieldIndex=0;
+  if(fields!=null)foreach(D field in fields){
+   body.Children.Add(Txt(S(field,"label"),12,"muted"));
+   var control=Field(field,"dialog.field."+fieldIndex++,title);
+   if(firstField==null)firstField=control;
+   body.Children.Add(control);
+  }
+  var scroll=Scroll(body);Grid.SetRow(scroll,1);layout.Children.Add(scroll);
+  var footer=new WrapPanel{Margin=new Thickness(0,16,0,0),
+   HorizontalAlignment=fa?HorizontalAlignment.Left:HorizontalAlignment.Right};Button first=null;
+  if(buttons!=null)foreach(D b in buttons){var button=ButtonFor(b,"dialog",title);if(first==null)first=button;footer.Children.Add(button);}
+  Grid.SetRow(footer,2);layout.Children.Add(footer);
+  Layer(layout,500,false);
+  if(firstField!=null)FocusControl(firstField);else if(first!=null)first.Focus();
  }
  void BusyCloseDialog(){
   // Keep an existing layer (search, confirm, modal) rather than replacing
@@ -85,24 +105,51 @@ public partial class View {
   string path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"NOTICE.md");
   Dialog(T("Licenses","مجوزها"),File.Exists(path)?File.ReadAllText(path):"Vazirmatn  •  SIL OFL 1.1\nrf-glass  •  MIT\nSee NOTICE.md in the repository.",new[]{Spec("close",T("Close","بستن"))},null);
  }
+ // Visible status line that is also the search live region: Narrator
+ // hears searching/results/selection while focus stays in the box.
+ void UpdateSearchStatus(string text,bool assertive=false){
+  if(searchStatus==null||text==null)return;
+  AutomationProperties.SetLiveSetting(searchStatus,
+   assertive?AutomationLiveSetting.Assertive:AutomationLiveSetting.Polite);
+  searchStatus.Text=fa?FieldDigits(text):text;
+ }
  void OpenSearch(string q){
   if(overlay!=null)Dismiss(false);
-  var layout=new DockPanel();
-  var input=new DockPanel{Margin=new Thickness(6,1,2,1)};
-  var lens=Glyph("\uE721",17);lens.Margin=new Thickness(8,0,12,0);Docked(input,lens,Dock.Left);
-  Docked(input,ButtonFor(Spec("close",T("Close search","بستن جست‌وجو"),"\uE711")),Dock.Right);
+  var layout=new Grid();
+  layout.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  layout.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  layout.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+  // Lens, box, close in reading order: Tab goes box -> close -> hits,
+  // mirrored visually in RTL, instead of close before the box.
+  var input=GridOf(0,-1,0);input.Margin=new Thickness(6,1,2,1);
+  var lens=Glyph("\uE721",17);lens.Margin=new Thickness(8,0,12,0);Put(input,lens);
   var box=new TextBox{Text=q,MaxLength=150,MinHeight=36,Background=Brushes.Transparent,Foreground=C("ink"),CaretBrush=C("ink"),BorderThickness=new Thickness(0),FontSize=15*scale,Padding=new Thickness(2,4,6,4),VerticalContentAlignment=VerticalAlignment.Center,FocusVisualStyle=null};
   AutomationProperties.SetName(box,T("Search settings","جست‌وجوی تنظیمات"));
-  input.Children.Add(box);
+  SetAutomationId(box,"search.input");RegisterFocus(box,"search.input");
+  Put(input,box,1);
+  Put(input,ButtonFor(Spec("close",T("Close search","بستن جست‌وجو"),"\uE711"),"search"),2);
   var field=new Border{Child=input,CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(2),BorderBrush=C("focus"),Background=Finish("field"),Margin=new Thickness(0,0,0,6)};
   box.GotKeyboardFocus+=delegate{field.BorderBrush=C("focus");};
   box.LostKeyboardFocus+=delegate{field.BorderBrush=C("controlEdge");};
-  Docked(layout,field,Dock.Top);hits=new StackPanel();layout.Children.Add(Scroll(hits));
+  layout.Children.Add(field);
+  searchStatus=Txt("",12,"muted");searchStatus.Margin=new Thickness(10,0,10,6);
+  AutomationProperties.SetLiveSetting(searchStatus,AutomationLiveSetting.Polite);
+  SetAutomationId(searchStatus,"search.status");
+  Grid.SetRow(searchStatus,1);layout.Children.Add(searchStatus);
+  hits=new StackPanel();var scroll=Scroll(hits);Grid.SetRow(scroll,2);layout.Children.Add(scroll);
   Layer(layout,580,true);searchBox=box;box.Focus();box.CaretIndex=box.Text.Length;
-  box.TextChanged+=delegate{remembered=0;Send("search",box.Text);};
+  // Coalesce typing: only the latest text is sent, and the queue drops
+  // any superseded queued search behind the worker's current call.
+  searchTimer=Later(140,delegate{if(searchBox==box)Send("search",box.Text);});
+  box.TextChanged+=delegate{
+   remembered=0;SearchedText=null;
+   UpdateSearchStatus(box.Text==""?T("Searching…","در حال جست‌وجو…")
+    :String.Format(T("Searching for \u201c{0}\u201d…","در حال جست‌وجوی «{0}»…"),box.Text));
+   Restart(searchTimer);
+  };
   Send("search",q);
  }
- void SelectHit(int i){
+ void SelectHit(int i,bool announce=false){
   if(results.Count==0)return;
   chosen=(i+results.Count)%results.Count;
   for(int n=0;n<results.Count;n++){
@@ -110,23 +157,43 @@ public partial class View {
    results[n].BorderBrush=n==chosen?Finish("rim"):Brushes.Transparent;
   }
   results[chosen].BringIntoView();
+  if(announce)UpdateSearchStatus(AutomationProperties.GetName(results[chosen]));
  }
  void ShowHits(D response){
+  if(response==null||searchBox==null||hits==null)return;
   if(S(response,"query")!=searchBox.Text)return;SearchedText=searchBox.Text;
+  UnregisterTree(hits);
   hits.Children.Clear();results.Clear();string group="";
-  foreach(D hit in A(response,"hits")){
+  string failure=S(response,"error");
+  if(failure!=""){
+   var errorText=Txt(failure,13,"error");errorText.Margin=new Thickness(10,20,10,20);hits.Children.Add(errorText);
+   UpdateSearchStatus(failure,true);
+   return;
+  }
+  foreach(D hit in Dicts(response,"hits")){
    if(S(hit,"group")!=group){group=S(hit,"group");var h=Txt(group,12,"muted",true);h.Margin=new Thickness(10,8,0,4);hits.Children.Add(h);}
-   var row=new DockPanel();
-   if(Obj(hit,"pin")!=null)Docked(row,ButtonFor(Obj(hit,"pin")),Dock.Right);
-   var b=ButtonFor(hit);int itemIndex=results.Count;b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.MinHeight=48;
+   var row=GridOf(-1,0);
+   int itemIndex=results.Count;
+   var b=ButtonFor(hit,"search."+itemIndex);
+   if(S(hit,"sub")!="")AutomationProperties.SetName(b,S(hit,"label")+" · "+S(hit,"sub"));
+   b.HorizontalContentAlignment=HorizontalAlignment.Stretch;b.MinHeight=48;
    var inside=new DockPanel();var g=Glyph(S(hit,"icon"));g.Margin=new Thickness(6,0,14,0);Docked(inside,g,Dock.Left);
    var words=new StackPanel();words.Children.Add(Txt(S(hit,"label"),14,"ink",true));if(S(hit,"sub")!="")words.Children.Add(Txt(S(hit,"sub"),12,"muted"));
    inside.Children.Add(words);b.Content=inside;b.Click+=delegate{lastQuery=S(response,"query");remembered=itemIndex;};
-   row.Children.Add(b);hits.Children.Add(row);results.Add(b);
+   Put(row,b);
+   if(Obj(hit,"pin")!=null)Put(row,ButtonFor(Obj(hit,"pin"),"search."+itemIndex+".pin",S(hit,"label")),1);
+   hits.Children.Add(row);results.Add(b);
   }
+  string query=S(response,"query");
   if(results.Count==0){
    var msg=Txt(T("No results found","موردی پیدا نشد"));msg.Margin=new Thickness(10,20,10,20);hits.Children.Add(msg);
-   var clear=ButtonFor(Spec("close",T("Clear search","پاک کردن")));clear.Click+=delegate{OpenSearch("");};hits.Children.Add(clear);
+   var clear=ButtonFor(Spec("close",T("Clear search","پاک کردن")),"search");clear.Click+=delegate{OpenSearch("");};hits.Children.Add(clear);
+   UpdateSearchStatus(query==""?T("No results found","موردی پیدا نشد")
+    :String.Format(T("No results for \u201c{0}\u201d","برای «{0}» موردی پیدا نشد"),query));
+  }else{
+   UpdateSearchStatus(query==""
+    ?String.Format(T(results.Count==1?"{0} result":"{0} results","{0} نتیجه"),results.Count)
+    :String.Format(T(results.Count==1?"{0} result for \u201c{1}\u201d":"{0} results for \u201c{1}\u201d","{0} نتیجه برای «{1}»"),results.Count,query));
   }
   SelectHit(Math.Max(0,remembered));
  }
@@ -137,7 +204,7 @@ public partial class View {
   if(k==Key.Escape&&!(Keyboard.FocusedElement is TextBox&&searchBox==null)&&!(Keyboard.FocusedElement is ComboBox)){CancelLayer();e.Handled=true;return;}
   if(overlay!=null){
    if(searchBox!=null&&searchBox.IsKeyboardFocused){
-    if(k==Key.Down||k==Key.Up){SelectHit(chosen+(k==Key.Down?1:-1));e.Handled=true;}
+    if(k==Key.Down||k==Key.Up){SelectHit(chosen+(k==Key.Down?1:-1),true);e.Handled=true;}
     if(k==Key.Enter&&results.Count>0&&SearchedText==searchBox.Text){var b=results[chosen];b.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));e.Handled=true;}
    }
    return;

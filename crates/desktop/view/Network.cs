@@ -29,6 +29,7 @@ public partial class View {
  Border budgetBar;
  Grid budgetTrack;
  Button monitorButton,copySamples,resetSamples;
+ string meterEntity="";
  void StopMeter(){
   live=reading=false;meterEpoch++;if(meter!=null)meter.Stop();meter=null;
  }
@@ -97,8 +98,8 @@ public partial class View {
   usageSummary.Text=T("Session total  ","مجموع جلسه  ")+DisplayBytes(downloadBytes+uploadBytes)+"  ·  "+
    DisplayCount(activeSeconds,"0")+T(" s measured"," ثانیه پایش");
   string label=live?T("Pause","مکث"):meterFailed?T("Retry","تلاش مجدد"):last==null?T("Start monitoring","شروع پایش"):T("Resume","ادامه");
-  if(label!=AutomationProperties.GetName(monitorButton)){
-   monitorButton.Content=Txt(label,14,"onAccent",true);AutomationProperties.SetName(monitorButton,label);
+  if(EntityName(meterEntity,label)!=AutomationProperties.GetName(monitorButton)){
+   monitorButton.Content=Txt(label,14,"onAccent",true);AutomationProperties.SetName(monitorButton,EntityName(meterEntity,label));
   }
   meterNote.Text=meterFailed?T("Counter unavailable. Refresh the adapter or try again.","شمارنده در دسترس نیست. آداپتور را تازه‌خوانی یا دوباره تلاش کنید."):
    live?T("Sampling while visible","پایش هنگام نمایش"):last==null?T("Ready","آماده"):T("Paused · last sample shown","متوقف · آخرین نمونه");
@@ -121,14 +122,16 @@ public partial class View {
   if(reading||!live||quitting)return;
   if(WindowState==WindowState.Minimized||!IsVisible){previousTick=0;return;}
   string id=meterId;int gen=meterEpoch;reading=true;
-  work.Add(delegate{
+  // A queued sample is stale by the time a newer one is due; coalesce
+  // it behind search and ordinary actions instead of blocking them.
+  work.Enqueue(2,"counters",delegate{
    D result;
    try{result=Call(new{a="counters",v=id});}
    catch(Exception){result=null;}
    long now=Stopwatch.GetTimestamp();
    Dispatcher.BeginInvoke(new Action(delegate{
-    if(quitting||gen!=meterEpoch||!live)return;
     reading=false;
+    if(quitting||gen!=meterEpoch||!live)return;
     long rx,tx;
     if(!long.TryParse(S(result,"rx"),out rx)||!long.TryParse(S(result,"tx"),out tx)){
      StopMeter();meterFailed=true;RefreshMeter();return;
@@ -171,9 +174,8 @@ public partial class View {
   };
   for(int n=0;n<options.Length;n++){
    int i=n;
-   var b=CheckButton(options[i],key+i,delegate{current=i;draw();change(i);});
+   var b=CheckButton(options[i],key+i,delegate{current=i;draw();change(i);},false,title);
    b.Padding=new Thickness(10,4,10,4);
-   AutomationProperties.SetName(b,title+" · "+options[i]);
    buttons.Add(b);line.Children.Add(b);
   }
   draw();return line;
@@ -184,14 +186,15 @@ public partial class View {
   if(!B(g,"online"))StopMeter();
   var panel=new StackPanel();
   var top=new WrapPanel();
+  meterEntity=S(g,"title");if(meterEntity=="")meterEntity=T("Traffic","ترافیک");
   monitorButton=CheckButton(T("Start monitoring","شروع پایش"),"meter",delegate{
     if(live)StopMeter();else StartMeter(id);RefreshMeter();
-  },true);
+  },true,meterEntity);
   monitorButton.IsEnabled=B(g,"online");
   resetSamples=CheckButton(T("Reset","بازنشانی"),"reset",delegate{
    bool restart=live;StopMeter();ClearSamples();if(restart)StartMeter(id);RefreshMeter();
-  });
-  copySamples=CheckButton(T("Copy CSV","کپی CSV"),"csv",CopySamples);
+  },false,meterEntity);
+  copySamples=CheckButton(T("Copy CSV","کپی CSV"),"csv",CopySamples,false,meterEntity);
   meterNote=Txt("",12,"muted");meterNote.Margin=new Thickness(10,0,0,0);
   top.Children.Add(monitorButton);top.Children.Add(resetSamples);top.Children.Add(copySamples);top.Children.Add(meterNote);panel.Children.Add(top);
   var legend=new WrapPanel{Margin=new Thickness(0,12,0,0)};
@@ -228,6 +231,7 @@ public partial class View {
  TextBox PlannerField(string key,string name,string value){
   var box=new TextBox{Width=154,MaxLength=14,Padding=new Thickness(9,4,9,4),Margin=new Thickness(1,6,12,8),Text=FieldDigits(value),FlowDirection=FlowDirection.LeftToRight,VerticalContentAlignment=VerticalAlignment.Center};
   StyleField(box,Spec("network.plan."+key,name));
+  SetAutomationId(box,"network.plan."+key);
   RegisterFocus(box,"network.plan."+key);
   box.CaretBrush=C("ink");box.SelectionBrush=C("accent");
   box.Template=FieldTemplate("plannerNumber","TextBox",@"
@@ -301,11 +305,11 @@ public partial class View {
    case "tabs":
     var tabs=new WrapPanel{Margin=new Thickness(0,12,0,0)};
     int i=0;
-    foreach(object label in A(g,"options")){
-     var spec=Spec("net:"+i,label.ToString());spec["ghost"]=true;
+    foreach(string label in Strings(g,"options")){
+     var spec=Spec("net:"+i,label);spec["ghost"]=true;
      var b=ButtonFor(spec);b.Padding=new Thickness(13,4,13,4);b.Resources["radius"]=new CornerRadius(15);
      if(i==I(g,"active")){
-      FinishButton(b,"nav");b.Content=Txt(label.ToString(),14,"accent",true);
+      FinishButton(b,"nav");b.Content=Txt(label,14,"accent",true);
       AutomationProperties.SetItemStatus(b,T("Selected","انتخاب شده"));
      }
      tabs.Children.Add(b);i++;

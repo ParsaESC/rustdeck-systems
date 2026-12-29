@@ -147,14 +147,22 @@ public partial class View {
                 completed == check ? await check : new InternetResult { Error = "timeout" };
             internetCancel = null;
             internetRunning = -1;
-            DrawInternetChecks(i);
+            // Background completion: never move focus from wherever the
+            // user has gone since starting the check. The live region
+            // announces the result; DrawInternetChecks only restores
+            // focus if it was already inside this panel (its button was
+            // replaced), which is preservation, not stealing.
+            DrawInternetChecks(i,true);
+            var result = internetResults[i];
+            Announce(CheckTitle(i)+" · "+CheckMessage(i,result),
+                result.Error!=null&&result.Error!="cancel");
         }
     }
-    Button CheckButton(string caption, string key, Action action, bool primary = false) {
+    Button CheckButton(string caption, string key, Action action, bool primary = false, string entity = "") {
         var spec = Spec("",caption);
         spec["primary"] = primary;
-        var b = ButtonFor(spec);
-        AutomationProperties.SetAutomationId(b, "network.check." + key);
+        var b = ButtonFor(spec,"",entity);
+        SetAutomationId(b, "network.check." + key);
         RegisterFocus(b, "network.check." + key);
         b.Click += delegate { action(); };
         return b;
@@ -164,8 +172,13 @@ public partial class View {
         DrawInternetChecks(-1);
         return internetPanel;
     }
-    void DrawInternetChecks(int focus) {
+    void DrawInternetChecks(int focus, bool background = false) {
         if (internetPanel == null) return;
+        bool focusInside = internetPanel.IsKeyboardFocusWithin;
+        string focusedKey = null;
+        var focused = System.Windows.Input.Keyboard.FocusedElement as FrameworkElement;
+        if (focusInside && focused != null) focusKeys.TryGetValue(focused,out focusedKey);
+        UnregisterTree(internetPanel);
         internetPanel.Children.Clear();
         var note = Txt(T("Each test uses the Windows network route. Review the destination before connecting.",
             "هر آزمون از مسیر شبکهٔ ویندوز استفاده می‌کند. پیش از اتصال، مقصد را بررسی کنید."),12,"muted");
@@ -200,34 +213,34 @@ public partial class View {
             Button button;
             if (internetRunning==i) {
                 details.Children.Add(Txt(T("Checking…","در حال بررسی…"),12,"accent"));
-                button=CheckButton(T("Cancel","لغو"),"stop",delegate { if(internetCancel!=null)internetCancel.Cancel(); });
+                button=CheckButton(T("Cancel","لغو"),"stop",delegate { if(internetCancel!=null)internetCancel.Cancel(); },false,CheckTitle(i));
             } else if (internetPrompt==i) {
-                button=CheckButton(T("Cancel","لغو"),"cancel",delegate {internetPrompt=-1;DrawInternetChecks(i);});
+                button=CheckButton(T("Cancel","لغو"),"cancel",delegate {internetPrompt=-1;DrawInternetChecks(i);},false,CheckTitle(i));
             } else {
                 button=CheckButton(r==null?T("Review test","مرور آزمون"):T("Try again","تلاش مجدد"),i.ToString(),
-                    delegate {internetPrompt=i;DrawInternetChecks(i);});
+                    delegate {internetPrompt=i;DrawInternetChecks(i);},false,CheckTitle(i));
                 button.IsEnabled = internetRunning < 0;
             }
-            AutomationProperties.SetName(button,CheckTitle(i)+" · "+AutomationProperties.GetName(button));
             if (focus==i) toFocus=button;
             Put(line,button,1);
             line.SizeChanged+=(sender,args)=>{
                 bool wrap=args.NewSize.Width<480*scale;
                 Grid.SetColumn(button,wrap?0:1);Grid.SetRow(button,wrap?1:0);
-                button.HorizontalAlignment=wrap?HorizontalAlignment.Left:HorizontalAlignment.Right;
-                button.Margin=wrap?new Thickness(32,8,0,0):new Thickness(2);
+                button.HorizontalAlignment=wrap?(fa?HorizontalAlignment.Right:HorizontalAlignment.Left):(fa?HorizontalAlignment.Left:HorizontalAlignment.Right);
+                button.Margin=wrap?(fa?new Thickness(0,8,32,0):new Thickness(32,8,0,0)):new Thickness(2);
             };
             row.Children.Add(line);
             if (r!=null && internetRunning!=i) {
                 string text=r.Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture)+"  ·  "+CheckMessage(i,r);
                 report.Add(CheckTitle(i)+"  ·  "+(i==2?DownloadHost:MicrosoftHost)+"  ·  "+text);
                 var result=Txt(text,13,r.Error==null?"ok":r.Error=="cancel"?"muted":"error",true);
-                result.Margin=new Thickness(32,6,0,0);
+                AutomationProperties.SetLiveSetting(result,AutomationLiveSetting.Polite);
+                result.Margin=fa?new Thickness(0,6,32,0):new Thickness(32,6,0,0);
                 AutomationProperties.SetHelpText(button,text);
                 row.Children.Add(result);
             }
             if (internetPrompt==i) {
-                var confirm=new StackPanel { Margin=new Thickness(32,10,0,0) };
+                var confirm=new StackPanel { Margin=fa?new Thickness(0,10,32,0):new Thickness(32,10,0,0) };
                 var domain=Txt(i==0?MicrosoftHost:i==1?"https://www.microsoft.com/":"https://speed.cloudflare.com/__down?bytes=5000000",12,"ink",true);
                 domain.FlowDirection=FlowDirection.LeftToRight;domain.HorizontalAlignment=HorizontalAlignment.Left;
                 confirm.Children.Add(domain);
@@ -238,8 +251,8 @@ public partial class View {
                     T("Download 5 MB plus network overhead. Cloudflare can see your public IP and request. Data charges may apply.",
                     "۵ مگابایت به همراه سربار شبکه دریافت می‌شود. کلادفلر می‌تواند IP عمومی و درخواست را ببیند. ممکن است هزینهٔ اینترنت داشته باشد.");
                 confirm.Children.Add(Txt(msg,13,"muted"));
-                var start=CheckButton(T("Run once","اجرای یک‌باره"),"run."+i,()=>StartInternetCheck(i),true);
-                start.HorizontalAlignment=HorizontalAlignment.Left;start.Margin=new Thickness(0,10,0,0);
+                var start=CheckButton(T("Run once","اجرای یک‌باره"),"run."+i,()=>StartInternetCheck(i),true,CheckTitle(i));
+                start.HorizontalAlignment=fa?HorizontalAlignment.Right:HorizontalAlignment.Left;start.Margin=new Thickness(0,10,0,0);
                 confirm.Children.Add(start);
                 row.Children.Add(confirm);
             }
@@ -249,10 +262,15 @@ public partial class View {
                 try {Clipboard.SetText(String.Join(Environment.NewLine,report));}
                 catch(System.Runtime.InteropServices.ExternalException){Alert(T("Clipboard is busy. Try again.","کلیپ‌بورد مشغول است. دوباره تلاش کنید."));}
             });
-            copy.HorizontalAlignment=HorizontalAlignment.Right;copy.Margin=new Thickness(0,10,0,0);
+            copy.HorizontalAlignment=fa?HorizontalAlignment.Left:HorizontalAlignment.Right;copy.Margin=new Thickness(0,10,0,0);
             internetPanel.Children.Add(copy);
         }
-        if (toFocus!=null) toFocus.Focus();
+        if (toFocus!=null&&(!background||focusInside)) {
+            FrameworkElement equivalent;
+            if (background&&focusedKey!=null&&tags.TryGetValue(focusedKey,out equivalent))
+                FocusControl(equivalent);
+            else toFocus.Focus();
+        }
     }
 }
 }

@@ -19,15 +19,74 @@ public partial class View {
  // ordinal in construction order. Construction order repeats on every
  // render of the same page, so the same control gets the same key again,
  // while another control that merely shares the action never overwrites
- // it. Tag and AutomationId still carry the plain action string.
+ // it. Tag still carries the plain action string; AutomationId uses
+ // the same instance key (see SetAutomationId below).
  Dictionary<string,FrameworkElement> tags=new Dictionary<string,FrameworkElement>();
  Dictionary<FrameworkElement,string> focusKeys=new Dictionary<FrameworkElement,string>();
+ Dictionary<FrameworkElement,string> focusBaseKeys=new Dictionary<FrameworkElement,string>();
  Dictionary<string,int> focusCounts=new Dictionary<string,int>();
  void RegisterFocus(FrameworkElement el,string baseKey){
   if(el==null||baseKey==null||baseKey=="")return;
+  if(focusKeys.ContainsKey(el))UnregisterTree(el);
   int n;focusCounts.TryGetValue(baseKey,out n);focusCounts[baseKey]=n+1;
   string key=n==0?baseKey:baseKey+"#"+n;
-  tags[key]=el;focusKeys[el]=key;
+  tags[key]=el;focusKeys[el]=key;focusBaseKeys[el]=baseKey;
+ }
+ // AutomationIds follow the same instance rule as focus keys: the first
+ // control with a stable base keeps it, later duplicates of that base get
+ // an ordinal, and removing a subtree (dialog, search hits, a redrawn
+ // panel) releases its ids so the next instance reuses the same id
+ // instead of drifting. Ids are therefore unique in the live tree while
+ // the common single-instance id stays exactly the action/row id.
+ Dictionary<string,int> automationCounts=new Dictionary<string,int>();
+ Dictionary<FrameworkElement,string> automationBaseIds=new Dictionary<FrameworkElement,string>();
+ void SetAutomationId(FrameworkElement el,string baseId){
+  if(el==null||String.IsNullOrEmpty(baseId))return;
+  string previous;
+  if(automationBaseIds.TryGetValue(el,out previous)){
+   automationBaseIds.Remove(el);
+   int old;if(automationCounts.TryGetValue(previous,out old)&&old>0)automationCounts[previous]=old-1;
+  }
+  int n;automationCounts.TryGetValue(baseId,out n);automationCounts[baseId]=n+1;
+  AutomationProperties.SetAutomationId(el,n==0?baseId:baseId+"#"+(n+1));
+  automationBaseIds[el]=baseId;
+ }
+ void UnregisterTree(DependencyObject root){UnregisterTree(root,new HashSet<DependencyObject>());}
+ void UnregisterTree(DependencyObject node,HashSet<DependencyObject> seen){
+  if(node==null||!seen.Add(node))return;
+  var el=node as FrameworkElement;
+  if(el!=null){
+   string key;
+   if(focusKeys.TryGetValue(el,out key)){
+    FrameworkElement tagged;
+    if(tags.TryGetValue(key,out tagged)&&tagged==el)tags.Remove(key);
+    focusKeys.Remove(el);
+    string baseKey;
+    if(focusBaseKeys.TryGetValue(el,out baseKey)){
+     focusBaseKeys.Remove(el);
+     int n;if(focusCounts.TryGetValue(baseKey,out n)&&n>0)focusCounts[baseKey]=n-1;
+    }
+   }
+   string baseId;
+   if(automationBaseIds.TryGetValue(el,out baseId)){
+    automationBaseIds.Remove(el);
+    int n;if(automationCounts.TryGetValue(baseId,out n)&&n>0)automationCounts[baseId]=n-1;
+   }
+  }
+  foreach(object child in LogicalTreeHelper.GetChildren(node)){
+   var dep=child as DependencyObject;if(dep!=null)UnregisterTree(dep,seen);
+  }
+  if(node is Visual)
+   for(int i=0;i<VisualTreeHelper.GetChildrenCount(node);i++)
+    UnregisterTree(VisualTreeHelper.GetChild(node,i),seen);
+ }
+ // A generic label ("Delete", "Pin", "Cancel") is not an accessible name
+ // on its own; where the row/dialog entity is known, name the control
+ // for both. The visible label is unchanged.
+ static string EntityName(string entity,string label){
+  if(String.IsNullOrEmpty(entity))return label;
+  if(String.IsNullOrEmpty(label))return entity;
+  return label.IndexOf(entity,StringComparison.Ordinal)>=0?label:entity+" · "+label;
  }
  List<FrameworkElement> regions=new List<FrameworkElement>();
  // Controls whose action mutates something. While a request is waiting they
@@ -63,6 +122,7 @@ public partial class View {
  }
  readonly FontFamily glyphFont=new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
  TextBlock Glyph(string glyph,int size=18,string role="muted"){
+  if(glyph==null)glyph="";else if(glyph.Length>4)glyph=glyph.Substring(0,4);
   return new TextBlock{FontFamily=glyphFont,Text=glyph,FontSize=size,
    Foreground=C(role),FlowDirection=FlowDirection.LeftToRight,VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Center};
  }
@@ -93,7 +153,8 @@ public partial class View {
   }
   return viewer;
  }
- Button ButtonFor(D spec,string context=""){
+ Button ButtonFor(D spec,string context="",string entity=""){
+  if(spec==null)spec=new D();
   string label=S(spec,"label"),g=S(spec,"icon"),a=S(spec,"a");
   bool primary=B(spec,"primary"),ghost=g!=""||B(spec,"external")||B(spec,"ghost");
   var b=new Button{MinWidth=32,MinHeight=32,Margin=new Thickness(2),VerticalContentAlignment=VerticalAlignment.Center,HorizontalContentAlignment=HorizontalAlignment.Center,
@@ -115,13 +176,15 @@ public partial class View {
    var symbol=Glyph(a=="pins"?"\uE70F":"\uE9E9",15,tone);
    symbol.Margin=new Thickness(0,0,8,0);Docked(inside,symbol,Dock.Left);
    inside.Children.Add(Txt(label,14,tone,primary));b.Content=inside;
-  }else if(g!=""){b.Content=Glyph(g,16);b.ToolTip=label;}
+  }else if(g!=""){b.Content=Glyph(g,16);b.ToolTip=EntityName(entity,label);}
   else if(B(spec,"external")){
    var row=new StackPanel{Orientation=Orientation.Horizontal};
    row.Children.Add(Txt(label,12,"muted"));var glyph=Glyph("\uE8A7",15);glyph.Margin=new Thickness(10,0,0,0);row.Children.Add(glyph);b.Content=row;
   }else b.Content=Txt(label,14,primary?"onAccent":"ink",primary);
-  AutomationProperties.SetName(b,label);AutomationProperties.SetAutomationId(b,a);
-  RegisterFocus(b,(context!=""?context+"|":"")+(a!=""?a:spec.ContainsKey("copy")?"copy":""));
+  AutomationProperties.SetName(b,EntityName(entity,label));
+  string instance=(context!=""?context+"|":"")+(a!=""?a:spec.ContainsKey("copy")?"copy":"");
+  SetAutomationId(b,instance);
+  RegisterFocus(b,instance);
   RegisterMutating(b,a);
   b.Click+=delegate{Click(spec,S(spec,"v"));};
   return b;
@@ -165,7 +228,7 @@ public partial class View {
   bool pending=B(item,"pending");
   bool home=S(data,"page")=="home";
   if(pending&&!SystemParameters.HighContrast)outer.Background=Finish("draft");
-  if(id!=""){anchors[id]=outer;AutomationProperties.SetAutomationId(outer,id);}
+  if(id!=""){if(!anchors.ContainsKey(id))anchors[id]=outer;SetAutomationId(outer,id);}
   var grid=GridOf(-1,0);outer.Child=grid;
   grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
   var labels=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,8,0)};
@@ -197,16 +260,17 @@ public partial class View {
    mark.Margin=new Thickness(0,0,home?12:15,0);Docked(left,mark,Dock.Left);
   }
   left.Children.Add(labels);Put(grid,left);
-  var tools=new WrapPanel{VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Right};
-  foreach(D spec in A(item,"buttons")){
-   var f=Field(spec,id);if(tools.Children.Count>0&&S(spec,"type")!="")f.Margin=new Thickness(6,0,0,0);tools.Children.Add(f);
+  var tools=new WrapPanel{VerticalAlignment=VerticalAlignment.Center,
+   HorizontalAlignment=fa?HorizontalAlignment.Left:HorizontalAlignment.Right};
+  foreach(D spec in Dicts(item,"buttons")){
+   var f=Field(spec,id,title);if(tools.Children.Count>0&&S(spec,"type")!="")f.Margin=new Thickness(6,0,0,0);tools.Children.Add(f);
   }
   if(Obj(item,"pin")!=null){
-   D pin=Obj(item,"pin");var b=ButtonFor(pin,id);b.Opacity=SystemParameters.HighContrast?1:.75;tools.Children.Add(b);
-   var m=new ContextMenu();var mi=new MenuItem{Header=S(pin,"label")};mi.Click+=delegate{Click(pin);};m.Items.Add(mi);outer.ContextMenu=m;
+   D pin=Obj(item,"pin");var b=ButtonFor(pin,id,title);b.Opacity=SystemParameters.HighContrast?1:.75;tools.Children.Add(b);
+   var m=new ContextMenu();var mi=new MenuItem{Header=EntityName(title,S(pin,"label"))};mi.Click+=delegate{Click(pin);};m.Items.Add(mi);outer.ContextMenu=m;
   }
   Put(grid,tools,1);
-  if(item.ContainsKey("drag")){
+  if(item.ContainsKey("drag")&&I(item,"drag",-1)>=0){
    int i=I(item,"drag");outer.AllowDrop=true;left.Cursor=Cursors.SizeAll;
    Point p=new Point();left.MouseLeftButtonDown+=(o,e)=>p=e.GetPosition(left);
    left.MouseMove+=(o,e)=>{if(e.LeftButton==MouseButtonState.Pressed&&(e.GetPosition(left)-p).Length>8)DragDrop.DoDragDrop(outer,new DataObject("RustDeck.Pin",i),DragDropEffects.Move);};
@@ -218,7 +282,8 @@ public partial class View {
    Action<double> adapt=w=>{
     bool below=w<480||w<toolWidth+195*scale;
     Grid.SetColumn(tools,below?0:1);Grid.SetRow(tools,below?1:0);
-    tools.HorizontalAlignment=below?HorizontalAlignment.Left:HorizontalAlignment.Right;
+    tools.HorizontalAlignment=below?(fa?HorizontalAlignment.Right:HorizontalAlignment.Left)
+     :(fa?HorizontalAlignment.Left:HorizontalAlignment.Right);
     tools.Margin=below?new Thickness(0,10,0,0):new Thickness(0);
     tools.MaxWidth=Math.Max(120,w);
    };
@@ -227,10 +292,10 @@ public partial class View {
   return outer;
  }
  void Group(StackPanel page,D group){
-  var rows=A(group,"rows");if(rows.Length==0)return;
+  var rows=Dicts(group,"rows");if(rows.Count==0)return;
   string title=S(group,"title");
   if(title!=""){var h=Txt(title,14,"ink",true);h.Margin=new Thickness(0,20,0,8);page.Children.Add(h);}
-  if(S(data,"page")=="home"&&rows.Length>1&&rows.Cast<D>().All(x=>S(x,"id").StartsWith("template")&&A(x,"buttons").Length==1)){
+  if(S(data,"page")=="home"&&rows.Count>1&&rows.All(x=>S(x,"id").StartsWith("template")&&Dicts(x,"buttons").Count==1)){
    page.Children.Add(Surface(TemplateGrid(rows),false));return;
   }
   var panel=new StackPanel();
@@ -247,12 +312,12 @@ public partial class View {
  }
  // The three suggested profiles share one surface. Reflow existing controls,
  // preserving keyboard focus, instead of regenerating them on every resize.
- FrameworkElement TemplateGrid(object[] rows){
+ FrameworkElement TemplateGrid(List<D> rows){
   var grid=new Grid();
   var cells=new List<Border>();
   var actions=new List<Button>();
-  for(int n=0;n<rows.Length;n++){
-   var item=(D)rows[n];
+  for(int n=0;n<rows.Count;n++){
+   var item=rows[n];
    grid.ColumnDefinitions.Add(new ColumnDefinition());
    grid.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
    var body=new DockPanel{LastChildFill=true};
@@ -263,27 +328,27 @@ public partial class View {
    var labels=new StackPanel{VerticalAlignment=VerticalAlignment.Top};
    labels.Children.Add(head);
    var desc=Txt(S(item,"sub"),12,"muted");desc.Margin=new Thickness(0,4,0,0);labels.Children.Add(desc);
-   var command=ButtonFor((D)A(item,"buttons")[0],id);
+   var command=ButtonFor(Dicts(item,"buttons")[0],id,S(item,"title"));
    actions.Add(command);Docked(body,command,Dock.Right);body.Children.Add(labels);
    var cell=new Border{Child=body,MinHeight=64,BorderBrush=C("line")};
-   cells.Add(cell);anchors[id]=cell;AutomationProperties.SetAutomationId(cell,id);
+   cells.Add(cell);if(id!=""&&!anchors.ContainsKey(id))anchors[id]=cell;SetAutomationId(cell,id);
    grid.Children.Add(cell);
   }
   int previous=-1;
   Action<double> adapt=w=>{
-   bool wide=w>=248*scale*rows.Length;
+   bool wide=w>=248*scale*rows.Count;
    bool tiny=w<380*scale;
    int mode=wide?2:tiny?0:1;
    if(previous==mode)return;
    previous=mode;
-   for(int i=0;i<rows.Length;i++){
+   for(int i=0;i<rows.Count;i++){
     var cell=cells[i];var b=actions[i];
     grid.ColumnDefinitions[i].Width=new GridLength(wide||i==0?1:0,GridUnitType.Star);
     Grid.SetColumn(cell,wide?i:0);Grid.SetRow(cell,wide?0:i);
     cell.BorderThickness=new Thickness(wide&&i>0?1:0,!wide&&i>0?1:0,0,0);
     cell.Padding=wide?new Thickness(18,12,16,12):new Thickness(15,10,13,10);
     DockPanel.SetDock(b,wide||tiny?Dock.Bottom:Dock.Right);
-    b.HorizontalAlignment=HorizontalAlignment.Left;b.VerticalAlignment=VerticalAlignment.Center;
+    b.HorizontalAlignment=fa?HorizontalAlignment.Right:HorizontalAlignment.Left;b.VerticalAlignment=VerticalAlignment.Center;
     b.Margin=wide||tiny?new Thickness(0,wide?10:8,0,0):new Thickness(10,0,0,0);
    }
   };
@@ -291,25 +356,28 @@ public partial class View {
   return grid;
  }
  FrameworkElement Toolbar(){
-  var bar=new DockPanel{MinHeight=48,Margin=new Thickness(10,0,14,0)};
-  var menu=ButtonFor(Spec("sidebar",T("Toggle navigation","نمایش پیمایش"),"\uE700"));Docked(bar,menu,Dock.Left);regions.Add(menu);
+  var bar=GridOf(0,0,0,-1,0);bar.MinHeight=48;bar.Margin=new Thickness(10,0,14,0);
+  var menu=ButtonFor(Spec("sidebar",T("Toggle navigation","نمایش پیمایش"),"\uE700"));Put(bar,menu);regions.Add(menu);
+  int column=1;
   foreach(string a in new[]{"back","forward"}){
-   bool back=a=="back";var b=ButtonFor(Spec(a,back?T("Back","عقب"):T("Forward","جلو"),back!=fa?"\uE76B":"\uE76C"));b.IsEnabled=B(data,a);Docked(bar,b,Dock.Left);
+   bool back=a=="back";var b=ButtonFor(Spec(a,back?T("Back","عقب"):T("Forward","جلو"),back!=fa?"\uE76B":"\uE76C"));b.IsEnabled=B(data,a);Put(bar,b,column++);
   }
   string name=T("Search settings","جست‌وجوی تنظیمات");searchButton=ButtonFor(Spec("search",name,"\uE721"));FinishButton(searchButton,"search");searchButton.VerticalAlignment=VerticalAlignment.Center;searchButton.MinHeight=32;
   var inside=new DockPanel();var k=Txt("Ctrl  K",11,"muted",true);k.FlowDirection=FlowDirection.LeftToRight;Docked(inside,new Border{CornerRadius=new CornerRadius(4),Background=Alpha("muted",.11),Padding=new Thickness(6,0,6,0),Margin=new Thickness(0,0,6,0),Child=k},Dock.Right);
   var lens=Glyph("\uE721",15);lens.Margin=new Thickness(6,0,10,0);Docked(inside,lens,Dock.Left);inside.Children.Add(Txt(name,13,"muted"));
-  searchLabel=inside;searchButton.HorizontalContentAlignment=HorizontalAlignment.Stretch;Docked(bar,searchButton,Dock.Right);regions.Add(searchButton);
+  searchLabel=inside;searchButton.HorizontalContentAlignment=HorizontalAlignment.Stretch;regions.Add(searchButton);
   var crumbs=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(8,0,4,0)};
-  var home=ButtonFor(Spec("nav:home",T("Home","خانه"),"\uE80F"));if(S(data,"page")!="home"){crumbs.Children.Add(home);crumbs.Children.Add(Glyph(fa?"\uE76B":"\uE76C",12));}
-  var current=Txt(S(data,"title"),14,"ink",true);current.Margin=new Thickness(12,0,0,0);crumbs.Children.Add(current);crumbs.ClipToBounds=true;trail=crumbs;bar.Children.Add(crumbs);return bar;
+  var home=ButtonFor(Spec("nav:home",T("Home","خانه"),"\uE80F"),"toolbar");if(S(data,"page")!="home"){crumbs.Children.Add(home);crumbs.Children.Add(Glyph(fa?"\uE76B":"\uE76C",12));}
+  var current=Txt(S(data,"title"),14,"ink",true);current.Margin=new Thickness(12,0,0,0);crumbs.Children.Add(current);crumbs.ClipToBounds=true;trail=crumbs;Put(bar,crumbs,3);Put(bar,searchButton,4);return bar;
  }
  Border Navigation(){
-  var dock=new DockPanel();var bottom=new StackPanel();var list=new StackPanel();sideItems=list;
-  Docked(dock,bottom,Dock.Bottom);sideScroll=Scroll(list);dock.Children.Add(sideScroll);
+  var dock=new Grid();dock.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+  dock.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+  var bottom=new StackPanel();var list=new StackPanel();sideItems=list;
+  sideScroll=Scroll(list);dock.Children.Add(sideScroll);Grid.SetRow(bottom,1);dock.Children.Add(bottom);
   bottom.Children.Add(new Border{Margin=new Thickness(14,6,14,6),Height=1,Background=C("line")});
   sideText.Clear();int index=0;
-  foreach(D nav in A(data,"nav")){
+  foreach(D nav in Dicts(data,"nav")){
    if(index==4){var label=Txt(T("Windows","ویندوز"),12,"muted",true);label.Margin=new Thickness(21,15,0,5);sideText.Add(label);list.Children.Add(label);}
    bool active=S(nav,"id")==S(data,"page")||(S(nav,"id")=="profiles"&&S(data,"page")=="editor")
     ||(S(nav,"id")=="home"&&S(data,"page")=="controls");

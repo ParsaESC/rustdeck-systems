@@ -80,9 +80,16 @@ impl Engine {
     pub fn corrupt_rows(&self) -> Result<(usize, usize), String> {
         self.store.corrupt_rows()
     }
+    /// Create, replace or rename a profile. Automation rules referencing
+    /// the old name follow the rename (and switch off if the profile is
+    /// left without settings) in the same storage transaction; callers
+    /// must not rewrite the rules separately around this call.
     pub fn save_profile(&mut self, old: Option<&str>, profile: &Profile) -> Result<(), String> {
         self.store.save_profile(old, profile)
     }
+    /// Delete a profile and detach its automation rules in the same
+    /// storage transaction; callers must not detach the rules separately
+    /// before this call, or a failed delete would leave them detached.
     pub fn delete_profile(&mut self, name: &str) -> Result<(), String> {
         self.store.delete_profile(name)
     }
@@ -100,6 +107,20 @@ impl Engine {
     }
     pub fn put(&mut self, key: &str, value: &Value) -> Result<(), String> {
         self.store.put(key, value)
+    }
+    /// Atomic read-modify-write of one kv value, for collections stored as
+    /// a single value such as the automation rules: saving, updating or
+    /// deleting a rule must transform the value read inside this call, not
+    /// a snapshot from an earlier `get`, so a concurrent change cannot be
+    /// overwritten and a failed transform leaves the stored value intact.
+    /// The transform runs under the writer lock and must not call back
+    /// into the engine.
+    pub fn update(
+        &mut self,
+        key: &str,
+        update: impl FnOnce(Option<Value>) -> Result<Value, String>,
+    ) -> Result<(), String> {
+        self.store.update(key, update)
     }
     pub fn clear_data(&mut self) -> Result<(), String> {
         self.clear(true)

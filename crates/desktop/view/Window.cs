@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -27,11 +26,76 @@ public partial class View {
  string lastFamily;
  FontFamily hostFont;
  Dictionary<string,string> invalid=new Dictionary<string,string>();
- BlockingCollection<Action> work=new BlockingCollection<Action>();
+ // One worker serializes every core call, but queued work is not all
+ // equal: a search the user is waiting on jumps ahead of queued reads and
+ // writes (it cannot preempt the call already running), a newer queued
+ // search or background read replaces its superseded twin instead of
+ // running stale, and ordinary actions keep their FIFO order among
+ // themselves so field commits still precede the Save/Review/Apply that
+ // captured them. Nothing here drops a normal or mutating action.
+ sealed class WorkItem{public int Priority;public string Kind;public Action Run;}
+ sealed class WorkQueue{
+  readonly List<WorkItem> items=new List<WorkItem>();
+  readonly object gate=new object();
+  bool completed;
+  public void Enqueue(int priority,string kind,Action run){
+   lock(gate){
+    if(completed)return;
+    if(kind!=null)items.RemoveAll(x=>x.Kind==kind);
+    items.Add(new WorkItem{Priority=priority,Kind=kind,Run=run});
+    System.Threading.Monitor.PulseAll(gate);
+   }
+  }
+  public void Drop(string kind){lock(gate)items.RemoveAll(x=>x.Kind==kind);}
+  public void CompleteAdding(){lock(gate){completed=true;items.Clear();System.Threading.Monitor.PulseAll(gate);}}
+  public bool Take(out Action run){
+   lock(gate){
+    while(items.Count==0&&!completed)System.Threading.Monitor.Wait(gate);
+    if(items.Count==0){run=null;return false;}
+    int best=0;
+    for(int i=1;i<items.Count;i++)if(items[i].Priority<items[best].Priority)best=i;
+    run=items[best].Run;items.RemoveAt(best);return true;
+   }
+  }
+ }
+ readonly WorkQueue work=new WorkQueue();
  Thread worker;
  FileSystemWatcher watch;
  DispatcherTimer refreshTimer,powerTimer,lookTimer;
  string reload="refresh",error="",previousPage="",lastStyle="";
+ // Notices belong to the page (and title, so two items sharing a page id
+ // do not share one) that produced them. A deferred warning therefore
+ // cannot surface on the next page, while Back/Forward to its own page
+ // shows it again. Explicit navigation clears the stored notice so the
+ // same text arriving fresh on a new page is treated as that page's own.
+ string errorScope="",noticeText="",noticeScope="",announcedNotice="";
+ bool noticeFresh;
+ bool historyRestore;
+ readonly Dictionary<string,string> pageFocus=new Dictionary<string,string>();
+ // Persistent live region: the visible status line is rebuilt by every
+ // render, so Narrator would never see its text change. This element
+ // survives renders (Render re-parents the same instance) and carries
+ // notice, search-adjacent and background-completion announcements
+ // without moving keyboard focus.
+ TextBlock announcer;
+ int announceSeq;
+ void Announce(string text,bool assertive=false){
+  if(quitting||String.IsNullOrEmpty(text))return;
+  if(announcer==null){
+   announcer=new TextBlock{Width=1,Height=1,Opacity=0,IsHitTestVisible=false,
+    HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top};
+   AutomationProperties.SetAutomationId(announcer,"status.live");
+  }
+  if(announcer.Parent==null)root.Children.Add(announcer);
+  AutomationProperties.SetLiveSetting(announcer,assertive?AutomationLiveSetting.Assertive:AutomationLiveSetting.Polite);
+  int seq=++announceSeq;
+  // Clear first so repeating the same message is still a change.
+  announcer.Text="";
+  Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+   if(!quitting&&seq==announceSeq&&announcer!=null)announcer.Text=text;
+  }));
+ }
+ static string ScopeOf(D d){return S(d,"page")+"\n"+S(d,"title");}
  int sent,seen,busyMutating;
  bool closePending;
  bool renderDeferred;
@@ -40,16 +104,33 @@ public partial class View {
  DispatcherTimer delayedRead;
  bool osFa=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="fa";
  string T(string en,string ir){return fa?ir:en;}
- Brush C(string role){return brushes.ContainsKey(role)?brushes[role]:Brushes.Gray;}
+ Brush C(string role){Brush b;return role!=null&&brushes.TryGetValue(role,out b)&&b!=null?b:Brushes.Gray;}
+ // Bridge colors are validated, never trusted: an invalid token or host
+ // palette entry keeps the previous/default brush instead of throwing
+ // out of StyleView and taking the whole render with it.
+ static readonly Dictionary<string,SolidColorBrush> colorCache=new Dictionary<string,SolidColorBrush>();
+ static bool TryColorBrush(string s,out SolidColorBrush brush){
+  brush=null;
+  if(String.IsNullOrEmpty(s)||s.Length>32)return false;
+  s=s.Trim();
+  if(colorCache.TryGetValue(s,out brush))return true;
+  try{
+   object value=ColorConverter.ConvertFromString(s);
+   if(!(value is Color))return false;
+   brush=new SolidColorBrush((Color)value);brush.Freeze();
+   if(colorCache.Count<256)colorCache[s]=brush;
+   return true;
+  }catch(Exception){brush=null;return false;}
+ }
  static SolidColorBrush ColorBrush(string s){
-  var c=(Color)ColorConverter.ConvertFromString(s);
-  var b=new SolidColorBrush(c); b.Freeze(); return b;
+  SolidColorBrush brush;
+  return TryColorBrush(s,out brush)?brush:Brushes.Gray;
  }
  Brush Alpha(string id,double a){
   var b=C(id).Clone();b.Opacity=Math.Max(0,Math.Min(1,a));b.Freeze();return b;
  }
  void UpdateWashes(bool glass){
-  double surface=I(Obj(look,"glass"),"surface",50)/100.0;
+  double surface=Clamp(I(Obj(look,"glass"),"surface",50),0,100)/100.0;
   Func<double,double,double> wash=(mid,full)=>surface<.5?surface*2*mid:mid+(surface*2-1)*(full-mid);
   root.Background=glass?Alpha("frame",dark?wash(.18,.4):wash(.2,.3)):systemBackdrop?Alpha("frame",look==null?.74:1):C("frame");
   if(sidebar!=null)sidebar.Background=glass?Brushes.Transparent:C("sidebar");
@@ -66,10 +147,15 @@ public partial class View {
   bool follow=mode=="auto"&&look!=null;
   if(mode=="auto")mode=S(look,"theme",S(config,"theme"));
   bool hc=SystemParameters.HighContrast;
-  var systemLight=(int)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1)==1;
+  bool systemLight=true;
+  try{object light=Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1);
+   if(light!=null)systemLight=Convert.ToInt32(light,CultureInfo.InvariantCulture)==1;}catch(Exception){}
   dark=mode=="dark"||mode=="black"||(mode=="system"&&!systemLight);
   var colors=Obj(Obj(config,"tokens"),dark?"dark":"light");
-  foreach(var x in colors)brushes[x.Key]=ColorBrush((string)x.Value);
+  if(colors!=null)foreach(string key in new List<string>(colors.Keys)){
+   SolidColorBrush brush;
+   if(TryColorBrush(S(colors,key),out brush))brushes[key]=brush;
+  }
   brushes["sidebar"]=Brushes.Transparent;
   var pal=Obj(look,"colors");
   string mat=S(prefs,"material","auto");
@@ -81,7 +167,8 @@ public partial class View {
    for(int i=0;i<from.Length;i++){
     string hex=S(pal,from[i]);if(hex.Length!=7&&hex.Length!=9)continue;
     if(hex.Length==9)hex="#"+hex.Substring(7)+hex.Substring(1,6);
-    brushes[to[i]]=ColorBrush(hex);
+    SolidColorBrush brush;
+    if(TryColorBrush(hex,out brush))brushes[to[i]]=brush;
    }
    if(mode=="black")brushes["frame"]=Brushes.Black;
   }
@@ -108,9 +195,11 @@ public partial class View {
    brushes["onAccent"]=SystemColors.HighlightTextBrush;
    foreach(string s in new[]{"selected","pressed","hover"})brushes[s]=SystemColors.ControlBrush;
   }
-  scale=I(look,"text_percent",100)/100.0;
-  object percent=Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Accessibility","TextScaleFactor",100);
-  if(percent is int)scale*=Math.Max(1,Math.Min(2.25,(int)percent/100.0));
+  scale=Clamp(I(look,"text_percent",100),50,200)/100.0;
+  try{object percent=Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Accessibility","TextScaleFactor",100);
+   if(percent!=null&&!(percent is string))
+    scale*=Math.Max(1,Math.Min(2.25,Convert.ToDouble(percent,CultureInfo.InvariantCulture)/100.0));
+  }catch(Exception){}
   var ff=fa?persianFont:latinFont;
   string host=S(look,"font");
   if(follow&&host!=""&&!fa){
@@ -121,6 +210,13 @@ public partial class View {
    }
    if(hostFont!=null)ff=hostFont;
   }
+  // Gradient finishes are derived from the palette; rebuild them only
+  // when the palette actually changed, not on every render.
+  var signature=new System.Text.StringBuilder();
+  signature.Append(dark).Append(hc);
+  var roles=new List<string>(brushes.Keys);roles.Sort();
+  foreach(string role in roles)signature.Append(role).Append('=').Append(brushes[role]).Append(';');
+  if(finishSignature!=signature.ToString()){finishSignature=signature.ToString();finishes.Clear();}
   root.FlowDirection=fa?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
   TextElementFont(ff);
   string style=mat+dark+hc+S(Obj(look,"glass"),"frost")+S(Obj(look,"glass"),"tint")+S(Obj(look,"glass"),"refraction")+S(Obj(look,"glass"),"saturation");
@@ -139,6 +235,15 @@ public partial class View {
   Width=Math.Min(1280,SystemParameters.WorkArea.Width);Height=Math.Min(800,SystemParameters.WorkArea.Height);
   WindowStartupLocation=WindowStartupLocation.CenterScreen;UseLayoutRounding=true;
   Content=root;root.PreviewKeyDown+=Keys;root.SizeChanged+=delegate{ResizeView();};
+  // Remember the last page control focused on each page (not navigation
+  // chrome, not a dialog) so Back/Forward can return focus to it.
+  root.GotKeyboardFocus+=delegate{
+   if(overlay!=null||previousPage=="")return;
+   var el=Keyboard.FocusedElement as FrameworkElement;string key;
+   if(el==null||!focusKeys.TryGetValue(el,out key))return;
+   if(key.StartsWith("nav:")||key=="back"||key=="forward"||key=="search"||key=="sidebar")return;
+   pageFocus[previousPage]=key;
+  };
   TextOptions.SetTextFormattingMode(root,TextFormattingMode.Display);
   refreshTimer=Later(220,delegate{if(!applying)Send(reload);reload="audio";});
   powerTimer=Later(5000,delegate{Send("power");});
@@ -146,7 +251,7 @@ public partial class View {
   SourceInitialized+=delegate{
    hwnd=new WindowInteropHelper(this).Handle;
    HwndSource.FromHwnd(hwnd).AddHook(WinEvent);
-   worker=new Thread(delegate(){foreach(var action in work.GetConsumingEnumerable())action();Call(new{a="stop"});});
+   worker=new Thread(delegate(){Action queued;while(work.Take(out queued))queued();Call(new{a="stop"});});
    worker.SetApartmentState(ApartmentState.MTA);worker.Name="RustDeck Worker";worker.IsBackground=true;worker.Start();
    string path=S(config,"path");
    if(path.Length>0)try{
@@ -251,14 +356,25 @@ public partial class View {
   }
   if(action=="apply"){applying=true;root.IsEnabled=false;}
   if(action=="discard"||action=="clearData"||action=="ed:cancel")ClearFieldEdits();
-  if(!transient)error="";
   bool search=action=="search";
+  bool history=action=="back"||action=="forward";
+  // A new mutating attempt clears the old warning, but background
+  // reads, search and navigation (including Back/Forward) must not:
+  // the warning is scoped to its page, so it cannot leak to the next
+  // page and returning to its own page shows it again.
+  if(mutating){error="";errorScope="";}
+  if(search)UpdateSearchStatus(val==""?T("Searching…","در حال جست‌وجو…")
+   :String.Format(T("Searching for \u201c{0}\u201d…","در حال جست‌وجوی «{0}»…"),val));
   int seq=search?++searchSeq:++sent;
   if(!search)waiting=true;
   if(mutating)busyMutating++;
   RefreshLock();
   long handle=hwnd.ToInt64();
-  work.Add(delegate{
+  // Search first, ordinary actions in order, background reads last and
+  // coalesced by kind: a queued refresh/look/power that a newer one
+  // supersedes never runs at all. Its sequence number is covered by the
+  // newer request, so waiting/busy accounting still settles.
+  work.Enqueue(search?0:transient?2:1,search?"search":transient?action:null,delegate{
    if(search&&seq!=searchSeq)return;
    D result;
    try{result=Call(new{a=action,v=val,seq=seq,hwnd=handle,fa=osFa});}
@@ -270,17 +386,44 @@ public partial class View {
     seen=seq;waiting=seq!=sent;
     if(mutating)busyMutating--;
     if(action=="apply"){applying=false;root.IsEnabled=true;}
-    if(result.ContainsKey("error"))error=S(result,"error");
+    if(result.ContainsKey("error")){
+     error=S(result,"error");
+     errorScope=error==""?"":result.ContainsKey("page")?ScopeOf(result):ScopeOf(data);
+    }
     if(!result.ContainsKey("page")){
      if(!started){delayedRead.Stop();root.Background=Brushes.White;root.Children.Clear();root.Children.Add(new TextBlock{Text=error,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(32)});}
+     else if(transient){
+      // Background news never replaces a dialog or steals focus; the
+      // scoped status line and the live region carry it instead.
+      string key=errorScope+"|"+error;
+      if(error!=""&&announcedNotice!=key){announcedNotice=key;Announce(error,true);}
+     }
      else Alert(error);
      RefreshLock();FlushDeferredRender();CheckClosePending();return;
     }
     started=true;
-    if(transient&&(Keyboard.FocusedElement is TextBox||overlay!=null)&&action!="look"&&action!="power"){RefreshLock();FlushDeferredRender();CheckClosePending();return;}
-    if(!transient&&result.ContainsKey("error")&&Obj(result,"modal")==null)Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(()=>Alert(error)));
+    if(transient&&(Keyboard.FocusedElement is TextBox||overlay!=null)&&action!="look"&&action!="power"){
+     string key=errorScope+"|"+error;
+     if(error!=""&&announcedNotice!=key){announcedNotice=key;Announce(error,true);}
+     RefreshLock();FlushDeferredRender();CheckClosePending();return;
+    }
+    if(!transient&&error!=""&&Obj(result,"modal")==null){
+     // Capture the warning and its page now. If the user has already
+     // moved on (or opened a layer) when this idle callback runs, the
+     // dialog must not appear on the next page; the scoped status line
+     // still shows it on its own page, including via Back.
+     string message=error,scope=errorScope;
+     Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(delegate{
+      if(!quitting&&overlay==null&&ScopeOf(data)==scope)Alert(message);
+     }));
+    }
     string oldPage=S(data,"page");bool oldReview=B(data,"review");
     data=result;
+    historyRestore=history;
+    // A notice carried by a fresh action/navigation response belongs to
+    // the page it lands on; one repeated by a background or history
+    // response is scoped to where it first appeared (see Render).
+    noticeFresh=!transient&&!history;
     if((action=="look"||action=="power")&&overlay!=null)DeferRender();
     else if(!waiting||action=="apply"||action=="start")Render(oldPage,oldReview);
     RefreshLock();FlushDeferredRender();CheckClosePending();

@@ -404,3 +404,61 @@ fn same_value_retention_clears_other_process_session() {
     a.set_retention(0).unwrap(); // same value: epoch must still move
     assert!(b.history().unwrap().is_empty());
 }
+
+#[test]
+fn profile_and_rules_operations_are_all_or_nothing() {
+    let temp = tempdir().unwrap();
+    let mut e = Engine::open_at(temp.path()).unwrap();
+    let profile = |name: &str| Profile {
+        name: name.into(),
+        settings: vec![domain::Setting {
+            id: "mouse.speed".into(),
+            target: "user".into(),
+            value: json!(10),
+        }],
+    };
+    e.save_profile(None, &profile("One")).unwrap();
+    e.put(
+        "automations",
+        &json!([{"name":"r1","profile":"One","ac":true,"enabled":true}]),
+    )
+    .unwrap();
+    // Rename carries the rule reference with it; no separate rules write.
+    e.save_profile(Some("One"), &profile("Uno")).unwrap();
+    assert_eq!(e.get("automations").unwrap().unwrap()[0]["profile"], "Uno");
+    // Rule update/delete go through the atomic transform; a failed
+    // transform leaves the stored rules untouched.
+    e.update("automations", |current| {
+        let mut rules = current.unwrap();
+        rules[0]["enabled"] = json!(false);
+        Ok(rules)
+    })
+    .unwrap();
+    assert_eq!(e.get("automations").unwrap().unwrap()[0]["enabled"], false);
+    let before = e.get("automations").unwrap();
+    assert!(
+        e.update("automations", |_| Err("2: Stale.".into()))
+            .is_err()
+    );
+    assert_eq!(e.get("automations").unwrap(), before);
+    // Corrupt rules block the delete and roll it back entirely.
+    let corrupt = json!([
+        {"name":"r1","profile":"Uno","ac":true,"enabled":true},
+        {"name":"bad","profile":"Uno","ac":"yes","enabled":true}
+    ]);
+    e.put("automations", &corrupt).unwrap();
+    assert!(e.delete_profile("Uno").is_err());
+    assert_eq!(e.profiles().unwrap()[0].name, "Uno");
+    assert_eq!(e.get("automations").unwrap(), Some(corrupt));
+    // With readable rules the delete detaches them in the same operation.
+    e.put(
+        "automations",
+        &json!([{"name":"r1","profile":"Uno","ac":true,"enabled":true}]),
+    )
+    .unwrap();
+    e.delete_profile("Uno").unwrap();
+    assert!(e.profiles().unwrap().is_empty());
+    let rules = e.get("automations").unwrap().unwrap();
+    assert_eq!(rules[0]["profile"], "");
+    assert_eq!(rules[0]["enabled"], false);
+}

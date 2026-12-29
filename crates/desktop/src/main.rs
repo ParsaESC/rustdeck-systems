@@ -28,11 +28,66 @@ fn parse_tokens(text: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|e| format!("Invalid design tokens: {e}"))
 }
 
+/// Bilingual (both languages: this boundary has no UI-language context
+/// yet) rejection for a malformed request value.
+const INVALID_REQUEST: &str =
+    "Invalid request value. Nothing was changed. / مقدار درخواست نامعتبر است. چیزی تغییر نکرد.";
+
+/// The action and its value from a request. `a` must be a string and
+/// `v`, when present, must be a string; a wrong-typed value is rejected
+/// instead of being coerced to an empty action/value.
+fn action_value(request: &Value) -> Result<(&str, &str), String> {
+    let action = request["a"].as_str().ok_or(INVALID_REQUEST)?;
+    let val = match request.get("v") {
+        None => "",
+        Some(Value::String(v)) => v,
+        _ => return Err(INVALID_REQUEST.into()),
+    };
+    Ok((action, val))
+}
+
+/// Optional typed fields the view sends with dispatch requests. When
+/// present they must have the expected type; a malformed `seq`, `fa` or
+/// `hwnd` is rejected instead of being coerced (echoed as null, read as
+/// English, or treated as no window).
+fn check_dispatch_fields(request: &Value) -> Result<(), String> {
+    if let Some(seq) = request.get("seq")
+        && seq.as_i64().is_none()
+    {
+        return Err(INVALID_REQUEST.into());
+    }
+    if let Some(fa) = request.get("fa")
+        && fa.as_bool().is_none()
+    {
+        return Err(INVALID_REQUEST.into());
+    }
+    if let Some(hwnd) = request.get("hwnd")
+        && hwnd.as_i64().is_none()
+    {
+        return Err(INVALID_REQUEST.into());
+    }
+    Ok(())
+}
+
+/// Glass parameters: absent/null detaches (the view's explicit signal),
+/// otherwise exactly four numbers. A malformed value is rejected
+/// instead of being coerced to a detach.
+fn glass_params(request: &Value) -> Result<Option<[f32; 4]>, String> {
+    match &request["params"] {
+        Value::Null => Ok(None),
+        params => serde_json::from_value(params.clone())
+            .map(Some)
+            .map_err(|_| INVALID_REQUEST.to_string()),
+    }
+}
+
 fn handle(request: Value) -> Result<Value, String> {
-    let action = request["a"].as_str().unwrap_or_default();
-    let val = request["v"].as_str().unwrap_or_default();
+    let (action, val) = action_value(&request)?;
     match action {
         "counters" => {
+            if !request["v"].is_string() {
+                return Err(INVALID_REQUEST.into());
+            }
             let (rx, tx) = deck_windows::network::counters(val)?;
             return Ok(json!({"rx":rx,"tx":tx}));
         }
@@ -43,9 +98,10 @@ fn handle(request: Value) -> Result<Value, String> {
             );
         }
         "glass" => {
-            let params = serde_json::from_value(request["params"].clone()).ok();
-            let h = request["hwnd"].as_i64().unwrap_or_default() as isize;
-            let running = deck_windows::glass(h, request["dark"] == true, params);
+            let params = glass_params(&request)?;
+            let h = request["hwnd"].as_i64().ok_or(INVALID_REQUEST)? as isize;
+            let dark = request["dark"].as_bool().ok_or(INVALID_REQUEST)?;
+            let running = deck_windows::glass(h, dark, params);
             return Ok(json!({"starting":deck_windows::glass_starting(h),"running":running}));
         }
         "stop" => {
@@ -56,6 +112,7 @@ fn handle(request: Value) -> Result<Value, String> {
         }
         _ => {}
     }
+    check_dispatch_fields(&request)?;
     STATE.with(|s| {
         with_slot(s, |slot| {
             if slot.is_none() {
@@ -110,6 +167,54 @@ mod tests {
         });
         assert_eq!(outer, Ok(()));
         assert_eq!(*cell.borrow(), Some(2));
+    }
+    #[test]
+    fn malformed_request_values_are_rejected_not_coerced() {
+        assert_eq!(
+            action_value(&json!({"a": "mode", "v": "1"})),
+            Ok(("mode", "1"))
+        );
+        // `v` may be omitted (tokens/stop), but not wrong-typed.
+        assert_eq!(action_value(&json!({"a": "tokens"})), Ok(("tokens", "")));
+        for bad in [
+            json!({}),
+            json!({"a": 3, "v": "1"}),
+            json!({"a": null}),
+            json!({"a": "mode", "v": 1}),
+            json!({"a": "mode", "v": true}),
+            json!({"a": "mode", "v": null}),
+            json!("mode"),
+        ] {
+            assert!(action_value(&bad).is_err(), "{bad}");
+        }
+        // Dispatch fields: absent is fine, wrong-typed is not.
+        assert!(check_dispatch_fields(&json!({"a": "start"})).is_ok());
+        assert!(check_dispatch_fields(&json!({"seq": 4, "fa": true, "hwnd": 12})).is_ok());
+        for bad in [
+            json!({"seq": "4"}),
+            json!({"seq": 1.5}),
+            json!({"fa": "yes"}),
+            json!({"hwnd": "12"}),
+            json!({"hwnd": null}),
+        ] {
+            assert!(check_dispatch_fields(&bad).is_err(), "{bad}");
+        }
+        // Glass: null/absent detaches, four numbers attach, anything
+        // else is rejected instead of detaching.
+        assert_eq!(glass_params(&json!({"a": "glass"})), Ok(None));
+        assert_eq!(glass_params(&json!({"params": null})), Ok(None));
+        assert_eq!(
+            glass_params(&json!({"params": [1, 2.5, 3, 4]})),
+            Ok(Some([1.0, 2.5, 3.0, 4.0]))
+        );
+        for bad in [
+            json!({"params": [1, 2, 3]}),
+            json!({"params": [1, 2, 3, 4, 5]}),
+            json!({"params": "glass"}),
+            json!({"params": [1, "2", 3, 4]}),
+        ] {
+            assert!(glass_params(&bad).is_err(), "{bad}");
+        }
     }
     #[test]
     fn invalid_tokens_are_an_error_not_a_panic() {

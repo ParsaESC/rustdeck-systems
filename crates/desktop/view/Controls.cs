@@ -68,14 +68,15 @@ public partial class View {
 
     static void FieldName(FrameworkElement c,string label,string action) {
         c.Tag=action;
-        AutomationProperties.SetAutomationId(c,action);
+        // AutomationId is assigned by Field/InputField, which know the
+        // row instance; the bare action repeats across rows.
         AutomationProperties.SetName(c,label);
         c.ToolTip=label;
         ToolTipService.SetInitialShowDelay(c,500);
     }
 
-    void StyleField(Control c,D spec) {
-        FieldName(c,S(spec,"label"),S(spec,"a"));
+    void StyleField(Control c,D spec,string entity="") {
+        FieldName(c,EntityName(entity,S(spec,"label")),S(spec,"a"));
         c.Foreground=C("ink");
         c.Background=Finish("field");
         c.BorderBrush=C("controlEdge");
@@ -89,12 +90,12 @@ public partial class View {
             c.Resources["rd."+role]=C(role);
         c.Resources["rd.handle"]=Finish("primary");
         c.Resources["rd.shell"]=SystemParameters.HighContrast?C("controlEdge"):Finish("rim");
-        if(S(spec,"disabled")=="True") { c.IsEnabled=false; c.Opacity=.6; }
+        if(B(spec,"disabled")) { c.IsEnabled=false; c.Opacity=.6; }
     }
 
-    CheckBox ToggleField(D spec,bool check) {
+    CheckBox ToggleField(D spec,bool check,string entity="") {
         CheckBox b=new CheckBox();
-        StyleField(b,spec);
+        StyleField(b,spec,entity);
         b.IsChecked=B(spec,"value");
         b.Template=check ?
             FieldTemplate("check","CheckBox",@"
@@ -162,9 +163,9 @@ public partial class View {
         return b;
     }
 
-    ComboBox ChoiceField(D spec) {
+    ComboBox ChoiceField(D spec,string entity="") {
         var c=new ComboBox { MinWidth=110, MaxWidth=240, MaxDropDownHeight=330, IsTextSearchEnabled=true };
-        StyleField(c,spec);
+        StyleField(c,spec,entity);
         c.Template=FieldTemplate("choice","ComboBox",@"
           <Grid>
             <ToggleButton x:Name='Toggle' Focusable='False' ClickMode='Press' IsChecked='{Binding IsDropDownOpen,Mode=TwoWay,RelativeSource={RelativeSource TemplatedParent}}'
@@ -205,8 +206,9 @@ public partial class View {
         style.Setters.Add(new Setter(Control.TemplateProperty,itemTemplate));
         style.Setters.Add(new Setter(Control.ForegroundProperty,C("ink")));
         c.ItemContainerStyle=style;
-        foreach(object text in A(spec,"options")) c.Items.Add(text.ToString());
-        c.SelectedIndex=I(spec,"value",-1);
+        foreach(string text in Strings(spec,"options")) c.Items.Add(text);
+        int selectedIndex=I(spec,"value",-1);
+        c.SelectedIndex=selectedIndex>=0&&selectedIndex<c.Items.Count?selectedIndex:-1;
         int selected=c.SelectedIndex;
         Action submit=delegate{
             if(c.SelectedIndex<0||c.SelectedIndex==selected)return;
@@ -227,14 +229,16 @@ public partial class View {
     }
 
 
-    Slider SliderField(D spec){
+    Slider SliderField(D spec,string entity=""){
+        int low=I(spec,"min"),high=I(spec,"max",100);
+        if(high<=low)high=low+1;
         var s=new Slider {
-            Minimum=I(spec,"min"),Maximum=I(spec,"max",100),Value=I(spec,"value"),
+            Minimum=low,Maximum=high,Value=Clamp(I(spec,"value"),low,high),
             TickFrequency=1,IsSnapToTickEnabled=true,IsMoveToPointEnabled=true,
-            SmallChange=1,LargeChange=I(spec,"max",100)==100?10:5,
+            SmallChange=1,LargeChange=high==100?10:5,
             FlowDirection=FlowDirection.LeftToRight,Width=220
         };
-        StyleField(s,spec);
+        StyleField(s,spec,entity);
         s.Template=FieldTemplate("range","Slider",@"
           <Grid Background='Transparent'>
             <Border x:Name='Ring' Margin='-4,0' Height='30' CornerRadius='8' BorderThickness='2'/>
@@ -303,7 +307,7 @@ public partial class View {
         }
         return new string(chars);
     }
-    FrameworkElement InputField(D spec,string rowId,bool numeric,Slider slider,bool test){
+    FrameworkElement InputField(D spec,string rowId,bool numeric,Slider slider,bool test,string entity=""){
         string action=S(spec,"a");
         string key=rowId+"|"+action;
         string original=S(spec,"value");
@@ -317,7 +321,9 @@ public partial class View {
             HorizontalContentAlignment=numeric?HorizontalAlignment.Center:HorizontalAlignment.Left,
             TextAlignment=numeric?TextAlignment.Center:TextAlignment.Left
         };
-        StyleField(box,spec);
+        StyleField(box,spec,entity);
+        SetAutomationId(box,rowId+"|"+action+"|text");
+        if(slider!=null)SetAutomationId(slider,rowId+"|"+action+"|range");
         // The text box and its slider are separate focus targets sharing
         // one action; register each under its own instance key so focus
         // returns to the one that had it, not to the wrapper's first child.
@@ -343,6 +349,7 @@ public partial class View {
           </ControlTemplate.Triggers>");
         string unit=S(spec,"unit");
         int min=I(spec,"min"),max=I(spec,"max",100);
+        if(max<min)max=min;
         var wrapper=new StackPanel();
         var line=new WrapPanel{VerticalAlignment=VerticalAlignment.Center,FlowDirection=numeric?FlowDirection.LeftToRight:FlowDirection};
         if(slider!=null){
@@ -358,6 +365,7 @@ public partial class View {
         }
         wrapper.Children.Add(line);
         var message=Txt("",12,"error");
+        AutomationProperties.SetLiveSetting(message,AutomationLiveSetting.Polite);
         message.Visibility=Visibility.Collapsed;
         message.TextWrapping=TextWrapping.Wrap;
         message.MaxWidth=slider==null?140:240;
@@ -390,7 +398,10 @@ public partial class View {
                 if(!Send(action,proposed)) { fieldEdits[key]=box.Text; return false; }
                 original=proposed;
                 if(slider!=null){
-                    fromSlider=true;slider.Value=Int32.Parse(proposed,CultureInfo.InvariantCulture);fromSlider=false;
+                    int parsed;
+                    if(Int32.TryParse(proposed,NumberStyles.Integer,CultureInfo.InvariantCulture,out parsed)){
+                        fromSlider=true;slider.Value=Math.Max(slider.Minimum,Math.Min(slider.Maximum,parsed));fromSlider=false;
+                    }
                 }
             }
             fieldEdits.Remove(key);
@@ -465,17 +476,18 @@ public partial class View {
         return wrapper;
     }
 
-    FrameworkElement Field(D spec,string rowId) {
+    FrameworkElement Field(D spec,string rowId,string entity="") {
+        if(spec==null)spec=new D();
         FrameworkElement result;
         switch(S(spec,"type")){
-            case "slider": result=InputField(spec,rowId,true,SliderField(spec),false);break;
-            case "number": result=InputField(spec,rowId,true,null,false);break;
-            case "input": result=InputField(spec,rowId,false,null,false);break;
-            case "test": result=InputField(spec,rowId,false,null,true);break;
-            case "choice": result=ChoiceField(spec);RegisterFocus(result,rowId+"|"+S(spec,"a"));break;
-            case "switch": result=ToggleField(spec,false);RegisterFocus(result,rowId+"|"+S(spec,"a"));break;
-            case "check": result=ToggleField(spec,true);RegisterFocus(result,rowId+"|"+S(spec,"a"));break;
-            default:result=ButtonFor(spec,rowId);break;
+            case "slider": result=InputField(spec,rowId,true,SliderField(spec,entity),false,entity);break;
+            case "number": result=InputField(spec,rowId,true,null,false,entity);break;
+            case "input": result=InputField(spec,rowId,false,null,false,entity);break;
+            case "test": result=InputField(spec,rowId,false,null,true,entity);break;
+            case "choice": result=ChoiceField(spec,entity);RegisterFocus(result,rowId+"|"+S(spec,"a"));SetAutomationId(result,rowId+"|"+S(spec,"a"));break;
+            case "switch": result=ToggleField(spec,false,entity);RegisterFocus(result,rowId+"|"+S(spec,"a"));SetAutomationId(result,rowId+"|"+S(spec,"a"));break;
+            case "check": result=ToggleField(spec,true,entity);RegisterFocus(result,rowId+"|"+S(spec,"a"));SetAutomationId(result,rowId+"|"+S(spec,"a"));break;
+            default:result=ButtonFor(spec,rowId,entity);break;
         }
         RegisterMutating(result,S(spec,"a"));
         return result;

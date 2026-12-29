@@ -9,8 +9,12 @@ public partial class View {
  // The rim and tint are sampled from the current palette. No bitmap caches,
  // blur passes or per-frame animation are needed when the window is at rest.
  readonly Dictionary<string,Brush> finishes=new Dictionary<string,Brush>();
+ string finishSignature="";
  Color Tone(string key,double alpha) {
-  Color c=((SolidColorBrush)C(key)).Color;c.A=(byte)Math.Round(c.A*alpha);return c;
+  var solid=C(key) as SolidColorBrush;
+  Color c=solid!=null?solid.Color:Colors.Gray;
+  double a=Double.IsNaN(alpha)?1:Math.Max(0,Math.Min(1,alpha));
+  c.A=(byte)Math.Round(c.A*a);return c;
  }
  static Color Mix(Color a,Color b,double amount){
   Func<byte,byte,byte> blend=(x,y)=>(byte)Math.Round(x*(1-amount)+y*amount);
@@ -87,7 +91,9 @@ public partial class View {
    Brush ink=C("onAccent"),fill=C("accent");
    if(!SystemParameters.HighContrast){
     var brand=Obj(Obj(config,"tokens"),"dark");
-    ink=ColorBrush(S(brand,"onAccent"));fill=ColorBrush(S(brand,"accent"));
+    SolidColorBrush parsed;
+    if(TryColorBrush(S(brand,"onAccent"),out parsed))ink=parsed;
+    if(TryColorBrush(S(brand,"accent"),out parsed))fill=parsed;
    }
    dc.DrawRoundedRectangle(fill,null,new Rect(0,0,32,32),8,8);
    var pen=new Pen(ink,2.6){StartLineCap=PenLineCap.Round,EndLineCap=PenLineCap.Round};
