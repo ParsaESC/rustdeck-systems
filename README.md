@@ -13,7 +13,7 @@ Review Windows settings in English or Persian. Compare a draft with live values,
 2. Press **Ctrl+K** and search for a setting. Try **Pointer speed**. Adjust it, open **Review changes** and compare the values. **Discard** cancels the draft. **Apply** changes Windows.
 3. Save a profile, pin a control or review a previous run under **History**. A later external change can make a restore unsafe. Check the current value before proceeding.
 
-نسخهٔ قابل‌حمل را از بخش Releases بگیرید و همهٔ فایل‌ها را در یک پوشه استخراج کنید. برنامه را با rustdeck.exe اجرا کنید. در Preferences زبان فارسی را انتخاب کنید. با Ctrl+K عبارتی مثل «ماوس» را جست‌وجو کنید. پیش از اعمال، تغییرها را مرور کنید. برای بازگرداندن موارد مجاز به تاریخچه بروید.
+Switch languages in **Preferences**. The layout mirrors for right-to-left input. [Persian quick start](docs/fa-IR.md) · [Contributor agent guide](AGENTS.md)
 
 ![Persian light mode](docs/screenshots/home-fa-light.png)
 
@@ -36,7 +36,7 @@ Use PowerShell from the extracted portable folder. The console and GUI share val
 
 ```powershell
 .\rustdeck.com search 'mouse speed' --json
-.\rustdeck.com search 'ماوس' --fa
+.\rustdeck.com search 'mouse' --fa
 .\rustdeck.com get mouse.speed
 .\rustdeck.com set mouse.speed 7 --dry-run
 .\rustdeck.com history --json

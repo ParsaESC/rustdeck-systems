@@ -1,0 +1,24 @@
+# Verification log
+
+Windows 11 Home x64 10.0.26300.10251, 12 logical processors, 16 GB RAM. Local checks used Rust 1.100.1 Windows GNU and PowerShell 7 on 2026-12-29. See [the catalog matrix](coverage.md) for per-route scope. This is an unsigned experimental build.
+
+| Phase | Evidence | Still to verify |
+|---|---|---|
+| Shell and layout | Acceptance run loaded the English and Persian home screens in dark and light, switched pages and captured narrow and wide review. | Narrator, keyboard-only full flow, forced high contrast, reduced motion, Snap, DPI transitions across displays and 200% zoom. |
+| Direct changes | The portable console read pointer speed 10, proposed 7 in dry-run and read 10 again. The test provider exercises conflict handling and repeated undo. | A controlled live write and selective undo matrix in a disposable Windows account. |
+| Catalog | Automated lookup in both languages and Windows read-only tests. | Live destination of each Settings link on different editions, policies and hardware. |
+| Profiles and history | Profile save, template review, simulated volume 62 to 32 to 42, conflicts, storage corruption, concurrent writers, partial execution and recovery tests. | Real hot unplug during apply, power loss during persistence and application upgrade. |
+| Automation and CLI | Power suggestion logic, dry-run parsing, portable CLI and route rejection tests. | Physical power source changes and parity of every CLI and GUI outcome. |
+| Distribution | Local ZIP checks and isolated host arguments, direct launch and uninstall exit. | Upgrade from a previous store version and a clean Windows install. |
+
+The initial [clean Windows CI](https://github.com/justbehrad/rustdeck-systems/actions/runs/52540459485) ran formatting, Clippy with warnings denied, locked tests, release packaging and the extracted console smoke test. Local baseline had 41 tests passing and three opt-in tests passing separately. The optional renderer check uses an isolated pattern. Live desktop capture, actual external network probes and full GPU performance remain unverified.
+
+## Screenshots and repeated checks
+
+Run `./tests/acceptance/capture.ps1` from the project root after a release build. Python is used for a disposable database fixture. The harness launches the real Rust executable with an instrumented build of the same view sources and records the client area using RenderTargetBitmap. It deliberately omits native chrome. The history conflict is a seeded test run. The acceptance hook is absent from both shipped binaries.
+
+[Home](screenshots/home.png) · [Review](screenshots/mouse-review.png) · [Persian search](screenshots/search-fa.png) · [Profiles](screenshots/profiles.png) · [Conflict](screenshots/history-conflict.png) · [Narrow review](screenshots/width-360.png) · [Light](screenshots/light.png) · [Persian light](screenshots/home-fa-light.png) · [Network tests](screenshots/connection-tests.png)
+
+## Performance observations
+
+One initial visible run with interaction reached 107.2 MiB of private working set and averaged 0.90% of total machine CPU over one minute. It cannot establish the idle budget. In a separate off-screen instrumented run, the process used 34.4 MiB private working set at 30 seconds and accrued no measurable CPU time over the next 60 seconds. Off-screen rendering can suspend work. No inference about visible GPU work follows from this sample. The test hardware differs from the proposed baseline. Power state was not recorded. First-input latency, 30-run warm p95, five cold boots and a 500-entry input-to-render benchmark remain open.
