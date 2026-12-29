@@ -220,9 +220,12 @@ unsafe fn adapter(a: &IP_ADAPTER_ADDRESSES_LH) -> Result<Value, String> {
     Ok(value)
 }
 
-/// IP-enabled interfaces in this compartment, excluding software loopback.
-/// Windows can change the required snapshot length between API calls.
-pub fn adapters() -> Result<Vec<Value>, String> {
+/// IP-enabled interfaces in this compartment, excluding software loopback,
+/// plus isolated per-adapter failures. One unreadable adapter is reported in
+/// the second list instead of being silently dropped or failing the whole
+/// snapshot; only a snapshot-level failure is a hard error. Windows can
+/// change the required snapshot length between API calls.
+pub fn adapters() -> Result<(Vec<Value>, Vec<String>), String> {
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size = 15 * 1024u32;
     for _ in 0..4 {
@@ -245,12 +248,12 @@ pub fn adapters() -> Result<Vec<Value>, String> {
         };
         match rc {
             ERROR_BUFFER_OVERFLOW => continue,
-            ERROR_NO_DATA => return Ok(Vec::new()),
+            ERROR_NO_DATA => return Ok((Vec::new(), Vec::new())),
             NO_ERROR => {}
             _ => return Err(err("GetAdaptersAddresses", rc)),
         }
         let mut items = Vec::new();
-        let mut failed = None;
+        let mut skipped = Vec::new();
         // SAFETY: on success the API supplies a null-terminated linked list
         // of adapter records. Follow pointers only while buffer is retained.
         unsafe {
@@ -258,16 +261,16 @@ pub fn adapters() -> Result<Vec<Value>, String> {
                 if a.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
                     match adapter(a) {
                         Ok(item) => items.push(item),
-                        Err(e) => failed = Some(e),
+                        Err(e) => skipped.push(e),
                     }
                 }
                 ptr = a.Next;
             }
         }
         if items.is_empty()
-            && let Some(e) = failed
+            && let Some(e) = skipped.first()
         {
-            return Err(e);
+            return Err(e.clone());
         }
         items.sort_by_key(|row| {
             (
@@ -275,7 +278,7 @@ pub fn adapters() -> Result<Vec<Value>, String> {
                 row["gateway"].as_array().is_none_or(Vec::is_empty),
             )
         });
-        return Ok(items);
+        return Ok((items, skipped));
     }
     Err(err("GetAdaptersAddresses", ERROR_BUFFER_OVERFLOW))
 }
@@ -368,7 +371,7 @@ mod tests {
     }
     #[test]
     fn reads_local_interfaces_without_logging_details() {
-        let rows = adapters().unwrap();
+        let (rows, _skipped) = adapters().unwrap();
         for row in &rows {
             let id = row["id"].as_str().unwrap();
             assert!(parse_id(id).is_ok());

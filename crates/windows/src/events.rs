@@ -75,6 +75,8 @@ pub struct Subscription {
     callback: IAudioEndpointVolumeCallback,
     endpoints: Vec<IAudioEndpointVolume>,
     devices: IMMDeviceEnumerator,
+    window: isize,
+    message: u32,
     _apartment: Apartment,
 }
 
@@ -118,31 +120,67 @@ pub fn subscribe(hwnd: isize, msg: u32) -> Result<Subscription, String> {
         callback,
         endpoints: Vec::new(),
         devices,
+        window: hwnd,
+        message: msg,
         _apartment: apartment,
     };
-    guard.refresh()?;
+    // Initial per-endpoint failures do not fail the whole subscription; the
+    // device notifier still reports topology changes and a later refresh
+    // retries. Only an enumeration failure above is fatal here.
+    let _ = guard.refresh()?;
     Ok(guard)
 }
 
 impl Subscription {
     /// Refresh device subscriptions in response to a topology change.
-    pub fn refresh(&mut self) -> Result<(), String> {
-        let devices = audio::active(&self.devices)?;
-        // SAFETY: all changes happen outside callbacks in the parent apartment.
+    ///
+    /// New registrations are made first, under a fresh callback, and the old
+    /// set is unregistered only once its replacement exists. Unregistering
+    /// first and then failing to re-register used to leave volume state
+    /// silently stale. Per-endpoint failures are returned as `skipped`
+    /// reasons instead of being swallowed; if every new registration fails
+    /// while an old set exists, the old set stays in place and the caller is
+    /// told, so the UI can mark the state stale rather than trust it.
+    pub fn refresh(&mut self) -> Result<Vec<String>, String> {
+        use windows::core::Interface;
+        let (devices, mut skipped) = audio::active(&self.devices)?;
+        let listener: IMMNotificationClient = Listener {
+            window: self.window,
+            message: self.message,
+        }
+        .into();
+        let callback: IAudioEndpointVolumeCallback = listener
+            .cast()
+            .map_err(|e| error("IAudioEndpointVolumeCallback", e))?;
+        let mut fresh = Vec::new();
+        // SAFETY: all changes happen outside callbacks in the parent
+        // apartment. The fresh callback is a distinct object from the old
+        // one, so unregistering the old set cannot remove a new registration
+        // on the same underlying endpoint.
         unsafe {
+            for device in &devices {
+                match audio::activate(device).and_then(|endpoint| {
+                    endpoint
+                        .RegisterControlChangeNotify(&callback)
+                        .map(|()| endpoint)
+                        .map_err(|e| error("RegisterControlChangeNotify", e))
+                }) {
+                    Ok(endpoint) => fresh.push(endpoint),
+                    Err(e) => skipped.push(e),
+                }
+            }
+            if fresh.is_empty() && !self.endpoints.is_empty() && !skipped.is_empty() {
+                // Keep the working old subscriptions; report why the new
+                // set could not replace them.
+                return Ok(skipped);
+            }
             for endpoint in self.endpoints.drain(..) {
                 let _ = endpoint.UnregisterControlChangeNotify(&self.callback);
             }
-            for device in devices {
-                // A disappearing endpoint must not disable notifications for others.
-                if let Ok(endpoint) = audio::activate(&device)
-                    && endpoint.RegisterControlChangeNotify(&self.callback).is_ok()
-                {
-                    self.endpoints.push(endpoint);
-                }
-            }
         }
-        Ok(())
+        self.callback = callback;
+        self.endpoints = fresh;
+        Ok(skipped)
     }
 }
 

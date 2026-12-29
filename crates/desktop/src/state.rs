@@ -266,9 +266,21 @@ impl App {
         self.editing_pins = false;
     }
     pub(crate) fn refresh_audio(&mut self) {
-        let result = self.provider.outputs();
+        let result = self.provider.outputs_with_skipped();
         let why = result.as_ref().err().cloned();
-        self.outputs = result.unwrap_or_default();
+        let (outputs, skipped) = result.unwrap_or_default();
+        self.outputs = outputs;
+        if !skipped.is_empty() {
+            // Isolated device failures are reported, not hidden: the
+            // readable outputs above still load normally.
+            let warning = self.t(
+                "Some audio outputs could not be read and were skipped; the rest loaded normally.",
+                "برخی خروجی‌های صدا خوانده نشدند و کنار گذاشته شدند؛ بقیه به‌صورت عادی بارگذاری شدند.",
+            );
+            if !self.notice.contains(&warning) {
+                self.notice = with_warning(&self.notice, &warning);
+            }
+        }
         self.target = repair_output_target(&self.target, &self.outputs);
         for id in ["audio.volume", "audio.mute"] {
             let v = if self.target.is_empty() {
@@ -589,7 +601,21 @@ impl App {
             "audio" => self.refresh_audio(),
             "devices" => {
                 if let Some(s) = &mut self.subscription {
-                    let _ = s.refresh();
+                    // A failed re-registration means volume notifications may
+                    // be stale; say so instead of silently trusting them.
+                    let stale = match s.refresh() {
+                        Ok(skipped) => !skipped.is_empty(),
+                        Err(_) => true,
+                    };
+                    if stale {
+                        let warning = self.t(
+                            "Audio change notifications could not be renewed for every output, so the volume shown may be out of date. Refresh to check.",
+                            "اعلان تغییرات صدا برای همهٔ خروجی‌ها تمدید نشد، پس حجم نمایش‌داده‌شده ممکن است قدیمی باشد. برای بررسی، تازه‌سازی کنید.",
+                        );
+                        if !self.notice.contains(&warning) {
+                            self.notice = with_warning(&self.notice, &warning);
+                        }
+                    }
                 }
                 self.refresh()
             }

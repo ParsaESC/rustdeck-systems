@@ -100,12 +100,49 @@ impl WindowsProvider {
         self.devices = Some(en.clone());
         Ok(en)
     }
-    pub fn outputs(&mut self) -> Result<Vec<Output>, String> {
-        let result = audio::outputs(&self.devices()?);
-        if result.is_err() {
-            self.devices = None;
+
+    /// Run a read-only audio operation, retrying once with a fresh
+    /// enumerator when the cached one fails. A cached enumerator goes stale
+    /// when the audio service restarts; previously only an `outputs()` error
+    /// invalidated it, so reads kept failing (or returning nothing) against
+    /// the dead object. Writes never retry here: an interrupted write must
+    /// not be replayed.
+    fn read_audio<T>(
+        &mut self,
+        mut op: impl FnMut(&IMMDeviceEnumerator) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let cached = self.devices.is_some();
+        match op(&self.devices()?) {
+            Ok(value) => Ok(value),
+            Err(e) if cached => {
+                self.devices = None;
+                op(&self.devices()?).map_err(|_| e)
+            }
+            Err(e) => {
+                self.devices = None;
+                Err(e)
+            }
         }
-        result
+    }
+
+    /// Outputs plus isolated per-device failures, for callers that can show
+    /// a warning. An empty list from a cached enumerator is retried once
+    /// fresh: after an audio-service restart the stale enumerator can report
+    /// no devices instead of an error.
+    pub fn outputs_with_skipped(&mut self) -> Result<(Vec<Output>, Vec<String>), String> {
+        let cached = self.devices.is_some();
+        let result = self.read_audio(audio::outputs)?;
+        if cached && result.0.is_empty() {
+            self.devices = None;
+            if let Ok(fresh) = audio::outputs(&self.devices()?) {
+                return Ok(fresh);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn outputs(&mut self) -> Result<Vec<Output>, String> {
+        Ok(self.outputs_with_skipped()?.0)
     }
 
     pub fn info(&mut self) -> Vec<(String, Result<String, String>)> {
@@ -140,7 +177,7 @@ fn is_audio(id: &str, target: &str) -> Result<bool, String> {
 impl SettingsProvider for WindowsProvider {
     fn read(&mut self, id: &str, target: &str) -> Result<ObservedValue, String> {
         let (value, raw) = if is_audio(id, target)? {
-            audio::read(&audio::endpoint(&self.devices()?, target)?, id)?
+            self.read_audio(|en| audio::read(&audio::endpoint(en, target)?, id))?
         } else {
             let value = spi::read(id)?;
             (value.clone(), value)
@@ -167,7 +204,15 @@ impl SettingsProvider for WindowsProvider {
     fn write(&mut self, id: &str, target: &str, value: &Value) -> Result<(), String> {
         domain::validate_write(id, value)?;
         if is_audio(id, target)? {
-            audio::write(&audio::endpoint(&self.devices()?, target)?, id, value)
+            // No retry: a failed write may or may not have landed, and
+            // replaying it could overwrite a later external edit. Drop the
+            // cached enumerator so the next read starts fresh.
+            let result = audio::endpoint(&self.devices()?, target)
+                .and_then(|ep| audio::write(&ep, id, value));
+            if result.is_err() {
+                self.devices = None;
+            }
+            result
         } else {
             spi::write(id, value)
         }
@@ -176,8 +221,7 @@ impl SettingsProvider for WindowsProvider {
         if observed.id != "audio.volume" {
             return observed.value == *requested;
         }
-        self.devices()
-            .and_then(|en| audio::endpoint(&en, &observed.target))
+        self.read_audio(|en| audio::endpoint(en, &observed.target))
             .is_ok_and(|ep| audio::verified(&ep, &observed.raw, requested))
     }
 }

@@ -11,6 +11,8 @@ pub struct Internet {
     adapters: Vec<Value>,
     profile: Value,
     fail: Option<String>,
+    /// Adapters that could not be read and were isolated from the list.
+    skipped: usize,
     selected: String,
 }
 /// Keep the current selection while its adapter still exists. A removed
@@ -33,9 +35,18 @@ fn repair_selection(selected: &str, adapters: &[Value], profile: &Value) -> Stri
 impl Internet {
     pub fn reload(&mut self) {
         self.profile = network::profile().unwrap_or_default();
-        let adapters = network::adapters();
-        self.fail = adapters.as_ref().err().cloned();
-        self.adapters = adapters.unwrap_or_default();
+        match network::adapters() {
+            Ok((adapters, skipped)) => {
+                self.fail = None;
+                self.skipped = skipped.len();
+                self.adapters = adapters;
+            }
+            Err(e) => {
+                self.fail = Some(e);
+                self.skipped = 0;
+                self.adapters = Vec::new();
+            }
+        }
         self.selected = repair_selection(&self.selected, &self.adapters, &self.profile);
     }
 }
@@ -453,6 +464,20 @@ impl App {
                             .unwrap_or(&unavailable),
                     )],
                 ));
+                if self.net.skipped > 0 {
+                    cards.push(group(
+                        "",
+                        vec![row(
+                            "skipped-adapters",
+                            t(
+                                "Some adapters could not be read and were skipped; the rest loaded normally.",
+                                "برخی آداپتورها خوانده نشدند و کنار گذاشته شدند؛ بقیه به‌صورت عادی بارگذاری شدند.",
+                            ),
+                            format!("{}", self.net.skipped),
+                            vec![btn("net:reload", t("Retry", "تلاش مجدد"))],
+                        )],
+                    ));
+                }
                 let Some(a) = selected else {
                     cards.push(group(
                         "",

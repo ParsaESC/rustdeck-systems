@@ -4,7 +4,14 @@ use serde_json::{Value, json};
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null_mut};
 use windows_sys::{
     Win32::{
-        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemAlloc, CoUninitialize},
+        Foundation::RPC_E_CHANGED_MODE,
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemAlloc, CoUninitialize},
+            LibraryLoader::{
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+                SetDefaultDllDirectories, SetDllDirectoryW,
+            },
+        },
         UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
     },
     core::GUID,
@@ -55,13 +62,72 @@ extern "system" fn dispatch(p: *const u16, n: i32) -> *mut u16 {
         dest
     }
 }
+/// What CoInitializeEx left us responsible for. S_OK and S_FALSE both own a
+/// balancing CoUninitialize; RPC_E_CHANGED_MODE means another apartment mode
+/// already owns this thread, so we must neither uninitialize nor pretend the
+/// STA the WPF view needs was established.
+#[derive(Debug, PartialEq)]
+enum ComInit {
+    Owned,
+    ChangedMode,
+    Failed(i32),
+}
+
+fn classify_com(hr: i32) -> ComInit {
+    if hr >= 0 {
+        ComInit::Owned
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComInit::ChangedMode
+    } else {
+        ComInit::Failed(hr)
+    }
+}
+
+/// A managed entry point that returns nonzero, or a host that never ran, is a
+/// startup failure even when every HRESULT along the way succeeded.
+fn startup_result(hr: i32, managed: Option<u32>) -> Result<(), String> {
+    if hr < 0 {
+        return Err(format!(
+            "Windows presentation could not start (0x{hr:08X}). Check .NET Framework 4.8 and the portable files.\nنمایش ویندوز شروع نشد. ‎.NET Framework 4.8‎ و فایل‌های نسخهٔ portable را بررسی کنید."
+        ));
+    }
+    match managed {
+        Some(0) => Ok(()),
+        Some(code) => Err(format!(
+            "The RustDeck view exited with code {code} instead of running. Check .NET Framework 4.8 and the portable files.\nنمای RustDeck به‌جای اجرا با کد {code} خارج شد. ‎.NET Framework 4.8‎ و فایل‌های نسخهٔ portable را بررسی کنید."
+        )),
+        None => Err(
+            "Windows presentation could not start: the runtime host was unavailable. Check .NET Framework 4.8 and the portable files.\nنمایش ویندوز شروع نشد: میزبان runtime در دسترس نبود. ‎.NET Framework 4.8‎ و فایل‌های نسخهٔ portable را بررسی کنید."
+                .into(),
+        ),
+    }
+}
+
+/// Keep native DLL resolution to the application directory and System32:
+/// never the current directory or PATH, where a planted DLL in a download
+/// folder could otherwise shadow a system library. The view assembly itself
+/// is loaded by absolute path beside the executable, so the portable layout
+/// is unchanged. Residual risk, documented in the README: anyone who can
+/// write to the portable folder can still replace the unsigned view DLL.
+fn restrict_dll_search() {
+    // SAFETY: both calls take only flags / a terminated empty string and
+    // affect only this process. Failure leaves the OS default search order;
+    // startup continues rather than failing on a hardening step.
+    unsafe {
+        let _ = SetDllDirectoryW(wide("").as_ptr());
+        let _ = SetDefaultDllDirectories(
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
+}
+
 pub fn run() -> Result<(), String> {
-    let path = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .with_file_name("RustDeck.View.dll");
+    restrict_dll_search();
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = exe.with_file_name("RustDeck.View.dll");
     if !path.is_file() {
         return Err(
-            "RustDeck.View.dll is missing. Extract the complete package before starting.".into(),
+            "RustDeck.View.dll is missing. Extract the complete package before starting.\nفایل RustDeck.View.dll وجود ندارد. پیش از اجرا، کل بسته را استخراج کنید.".into(),
         );
     }
     let file: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -71,7 +137,22 @@ pub fn run() -> Result<(), String> {
     // SAFETY: ICLRRuntimeHost inherits IUnknown. Slots 3 and 11 are Start and
     // ExecuteInDefaultAppDomain. The pinned function address is valid for this process.
     unsafe {
-        let init = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
+        let init = classify_com(CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32));
+        if init != ComInit::Owned {
+            // ChangedMode: the thread already belongs to another apartment;
+            // starting an STA WPF view here would fail obscurely inside the
+            // CLR, so report it plainly. Nothing was initialized by us, so
+            // there is no CoUninitialize to balance.
+            let code = match init {
+                ComInit::ChangedMode => RPC_E_CHANGED_MODE,
+                ComInit::Failed(hr) => hr,
+                ComInit::Owned => unreachable!(),
+            };
+            return Err(format!(
+                "Windows presentation could not start: COM initialization failed (0x{code:08X}).\nنمایش ویندوز شروع نشد: راه‌اندازی COM ناموفق بود."
+            ));
+        }
+        let mut managed = None;
         let mut hr = CorBindToRuntimeEx(
             wide("v4.0.30319").as_ptr(),
             wide("wks").as_ptr(),
@@ -103,17 +184,32 @@ pub fn run() -> Result<(), String> {
                     wide(&(dispatch as *const () as usize).to_string()).as_ptr(),
                     &mut ret,
                 );
+                if hr >= 0 {
+                    managed = Some(ret);
+                }
             }
             release(host);
         }
-        if init >= 0 {
-            CoUninitialize();
-        }
-        if hr < 0 {
-            return Err(format!(
-                "Windows presentation could not start (0x{hr:08X}). Check .NET Framework 4.8 and the portable files."
-            ));
-        }
+        CoUninitialize();
+        startup_result(hr, managed)
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn com_initialization_outcomes_are_classified() {
+        assert_eq!(classify_com(0), ComInit::Owned); // S_OK
+        assert_eq!(classify_com(1), ComInit::Owned); // S_FALSE, still balanced
+        assert_eq!(classify_com(RPC_E_CHANGED_MODE), ComInit::ChangedMode);
+        assert_eq!(classify_com(-2147467259), ComInit::Failed(-2147467259));
+    }
+    #[test]
+    fn managed_failure_is_not_reported_as_success() {
+        assert!(startup_result(0, Some(0)).is_ok());
+        assert!(startup_result(0, Some(1)).is_err());
+        assert!(startup_result(0, None).is_err());
+        assert!(startup_result(-2147467259, Some(0)).is_err());
+    }
 }

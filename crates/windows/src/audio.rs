@@ -56,32 +56,47 @@ fn name(device: &IMMDevice) -> Result<String, String> {
     }
 }
 
-pub(super) fn active(en: &IMMDeviceEnumerator) -> Result<Vec<IMMDevice>, String> {
+/// Active endpoints plus the per-item failures that were isolated. One
+/// broken device must neither vanish silently nor take the whole list down:
+/// callers surface `skipped` while still showing every readable endpoint.
+/// A failure of the enumeration itself is still a hard error.
+pub(super) fn active(en: &IMMDeviceEnumerator) -> Result<(Vec<IMMDevice>, Vec<String>), String> {
     // SAFETY: collection owns the enumerated references until Item clones them.
     unsafe {
         let devices = en
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .map_err(|e| error("EnumAudioEndpoints", e))?;
         let count = devices.GetCount().map_err(|e| error("GetCount", e))?;
-        (0..count)
-            .map(|i| {
-                devices
-                    .Item(i)
-                    .map_err(|e| error("IMMDeviceCollection::Item", e))
-            })
-            .collect()
+        let mut list = Vec::new();
+        let mut skipped = Vec::new();
+        for i in 0..count {
+            match devices.Item(i) {
+                Ok(device) => list.push(device),
+                Err(e) => skipped.push(error("IMMDeviceCollection::Item", e)),
+            }
+        }
+        Ok((list, skipped))
     }
 }
 
-pub(super) fn outputs(en: &IMMDeviceEnumerator) -> Result<Vec<Output>, String> {
+pub(super) fn outputs(en: &IMMDeviceEnumerator) -> Result<(Vec<Output>, Vec<String>), String> {
     // SAFETY: no raw memory is shared. eMultimedia only identifies the suggested output.
     let default = unsafe { en.GetDefaultAudioEndpoint(eRender, eMultimedia) }
         .ok()
         .and_then(|d| id(&d).ok());
+    let (devices, mut skipped) = active(en)?;
     let mut list = Vec::new();
-    for device in active(en)? {
-        let id = id(&device)?;
-        let name = name(&device)
+    for device in &devices {
+        // An endpoint whose stable ID cannot be read cannot be addressed
+        // safely later, so it is reported and skipped, never guessed.
+        let id = match id(device) {
+            Ok(id) => id,
+            Err(e) => {
+                skipped.push(e);
+                continue;
+            }
+        };
+        let name = name(device)
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("Audio #{}", list.len() + 1));
@@ -92,7 +107,7 @@ pub(super) fn outputs(en: &IMMDeviceEnumerator) -> Result<Vec<Output>, String> {
         });
     }
     distinguish(&mut list);
-    Ok(list)
+    Ok((list, skipped))
 }
 
 fn distinguish(list: &mut [Output]) {
