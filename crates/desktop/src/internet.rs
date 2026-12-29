@@ -8,12 +8,64 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub struct Internet {
     pub tab: usize,
+    /// Picker summaries only (`id`, `name`, `up`). Adapter addresses
+    /// are private: the MAC, IP and DNS details of every adapter must
+    /// not sit in desktop state just because the picker lists names.
     adapters: Vec<Value>,
+    /// Displayed detail fields for the selected adapter only, trimmed
+    /// by [`detail`]. Selecting another adapter re-reads the snapshot
+    /// and keeps only that adapter's detail.
+    detail: Option<Value>,
     profile: Value,
     fail: Option<String>,
     /// Adapters that could not be read and were isolated from the list.
     skipped: usize,
     selected: String,
+}
+/// What the adapter picker shows for every adapter.
+fn summary(adapter: &Value) -> Value {
+    json!({"id":adapter["id"],"name":adapter["name"],"up":adapter["up"]})
+}
+/// Fields the Adapters, Traffic and Health tabs display for the
+/// selected adapter. Anything else the snapshot carries (DNS suffix,
+/// enabled-family flags, future fields) is dropped here, in the
+/// desktop layer; the Windows snapshot API is unchanged.
+const DETAIL_FIELDS: [&str; 26] = [
+    "id",
+    "name",
+    "description",
+    "up",
+    "kind",
+    "ipv4",
+    "ipv6",
+    "gateway",
+    "dns",
+    "dhcp",
+    "dhcp_server",
+    "rx_speed",
+    "tx_speed",
+    "mac",
+    "mtu",
+    "metric",
+    "metric6",
+    "index",
+    "rx_bytes",
+    "tx_bytes",
+    "rx_packets",
+    "tx_packets",
+    "rx_errors",
+    "tx_errors",
+    "rx_drops",
+    "tx_drops",
+];
+fn detail(adapter: &Value) -> Value {
+    let mut kept = json!({});
+    for field in DETAIL_FIELDS {
+        if let Some(value) = adapter.get(field) {
+            kept[field] = value.clone();
+        }
+    }
+    kept
 }
 /// Keep the current selection while its adapter still exists. A removed
 /// adapter (or no selection yet) falls back to the profile adapter, then an
@@ -33,21 +85,47 @@ fn repair_selection(selected: &str, adapters: &[Value], profile: &Value) -> Stri
         .into()
 }
 impl Internet {
+    /// Keep picker summaries for all adapters and trimmed detail for
+    /// the selected one; the rest of the snapshot is dropped here.
+    fn ingest(&mut self, adapters: Vec<Value>, skipped: usize) {
+        self.skipped = skipped;
+        self.adapters = adapters.iter().map(summary).collect();
+        self.selected = repair_selection(&self.selected, &self.adapters, &self.profile);
+        self.detail = adapters
+            .iter()
+            .find(|a| a["id"] == self.selected && !self.selected.is_empty())
+            .map(detail);
+    }
     pub fn reload(&mut self) {
         self.profile = network::profile().unwrap_or_default();
         match network::adapters() {
             Ok((adapters, skipped)) => {
                 self.fail = None;
-                self.skipped = skipped.len();
-                self.adapters = adapters;
+                let skipped = skipped.len();
+                self.ingest(adapters, skipped);
             }
             Err(e) => {
                 self.fail = Some(e);
                 self.skipped = 0;
                 self.adapters = Vec::new();
+                self.detail = None;
+                self.selected = repair_selection(&self.selected, &self.adapters, &self.profile);
             }
         }
-        self.selected = repair_selection(&self.selected, &self.adapters, &self.profile);
+    }
+    /// Select an adapter by re-reading the snapshot, since only the
+    /// previously selected adapter's detail is retained. A failed read
+    /// keeps the previous selection and detail and reports the error
+    /// instead of showing one adapter's addresses under another's name.
+    /// An adapter that vanished since the picker rendered falls back
+    /// through the usual selection repair.
+    fn select(&mut self, id: &str) -> Result<(), String> {
+        let (adapters, skipped) = network::adapters()?;
+        self.fail = None;
+        self.selected = id.into();
+        let skipped = skipped.len();
+        self.ingest(adapters, skipped);
+        Ok(())
     }
 }
 const TABS: [(&str, &str, &str); 7] = [
@@ -245,8 +323,14 @@ impl App {
         match arg {
             "adapter" => {
                 let index = val.parse::<usize>().map_err(|_| "2: Adapter")?;
-                if let Some(id) = self.net.adapters.get(index).and_then(|a| a["id"].as_str()) {
-                    self.net.selected = id.into();
+                if let Some(id) = self
+                    .net
+                    .adapters
+                    .get(index)
+                    .and_then(|a| a["id"].as_str())
+                    .map(String::from)
+                {
+                    self.net.select(&id)?;
                 }
             }
             "reload" => self.refresh_network_status(),
@@ -328,7 +412,13 @@ impl App {
             .adapters
             .iter()
             .position(|a| a["id"] == self.net.selected);
-        let selected = i.and_then(|i| self.net.adapters.get(i));
+        // Detail exists only for the selected adapter; a stale detail
+        // for another adapter is never rendered under this selection.
+        let selected = self
+            .net
+            .detail
+            .as_ref()
+            .filter(|a| a["id"] == self.net.selected && i.is_some());
         let picker = |names: Vec<String>, idx: usize, subtitle: &str| {
             row(
                 "adapters",
@@ -756,6 +846,62 @@ mod tests {
         assert_eq!(repair_selection("wifi", &[], &profile), "");
         // Initial selection follows the same preference order.
         assert_eq!(repair_selection("", &adapters, &profile), "eth");
+    }
+    #[test]
+    fn state_keeps_detail_only_for_the_selected_adapter() {
+        let full = |id: &str, mac: &str, ip: &str| {
+            json!({"id":id,"name":id,"description":"desc","up":true,"kind":"Wi-Fi",
+                "mac":mac,"ipv4":[ip],"ipv6":[],"gateway":["192.0.2.1"],"dns":["192.0.2.53"],
+                "dhcp":true,"dhcp_server":"192.0.2.1","dns_suffix":"home.example",
+                "ipv4_enabled":true,"ipv6_enabled":true,"mtu":1500,"metric":25,"metric6":25,
+                "index":7,"rx_speed":1000,"tx_speed":1000,"rx_bytes":1,"tx_bytes":2,
+                "rx_packets":3,"tx_packets":4,"rx_errors":0,"tx_errors":0,
+                "rx_drops":0,"tx_drops":0})
+        };
+        let mut net = Internet {
+            profile: json!({"id":"wifi"}),
+            ..Internet::default()
+        };
+        net.ingest(
+            vec![
+                full("wifi", "AA:BB:CC:DD:EE:01", "192.0.2.10/24"),
+                full("eth", "AA:BB:CC:DD:EE:02", "198.51.100.10/24"),
+            ],
+            0,
+        );
+        assert_eq!(net.selected, "wifi");
+        // Picker summaries carry no addresses at all.
+        for summary in &net.adapters {
+            assert_eq!(
+                summary.as_object().unwrap().keys().collect::<Vec<_>>(),
+                ["id", "name", "up"]
+            );
+        }
+        // The selected adapter keeps the displayed detail, minus the
+        // fields no tab shows.
+        let detail = net.detail.as_ref().unwrap();
+        assert_eq!(detail["mac"], "AA:BB:CC:DD:EE:01");
+        assert!(detail.get("dns_suffix").is_none());
+        assert!(detail.get("ipv4_enabled").is_none());
+        // Nothing of the other adapter's addressing survives in state.
+        let state = json!({"adapters":net.adapters,"detail":net.detail}).to_string();
+        for private in ["AA:BB:CC:DD:EE:02", "198.51.100.10", "home.example"] {
+            assert!(!state.contains(private), "{private} leaked into state");
+        }
+        // Switching selection through a fresh snapshot swaps the detail
+        // and drops the previously selected adapter's addresses.
+        net.selected = "eth".into();
+        net.ingest(
+            vec![
+                full("wifi", "AA:BB:CC:DD:EE:01", "192.0.2.10/24"),
+                full("eth", "AA:BB:CC:DD:EE:02", "198.51.100.10/24"),
+            ],
+            0,
+        );
+        assert_eq!(net.detail.as_ref().unwrap()["mac"], "AA:BB:CC:DD:EE:02");
+        let state = json!({"adapters":net.adapters,"detail":net.detail}).to_string();
+        assert!(!state.contains("AA:BB:CC:DD:EE:01"));
+        assert!(!state.contains("192.0.2.10"));
     }
     #[test]
     fn distinguishes_link_rate_from_bytes() {

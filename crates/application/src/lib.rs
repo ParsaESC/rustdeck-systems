@@ -4,7 +4,7 @@
 use domain::{
     DraftChange, MAX_CHANGES, MAX_LABEL_CHARS, MAX_PROFILE_NAME_CHARS, MAX_SESSION_RUNS,
     ObservedValue, Profile, Run, RunItem, SettingsProvider, is_portable, needs_confirmation, order,
-    validate, validate_target, validate_write,
+    redact_error_text, validate, validate_target, validate_write, values_equal,
 };
 use serde_json::Value;
 use std::{
@@ -36,19 +36,38 @@ pub fn data_dir() -> Result<PathBuf, String> {
 /// so a provider-supplied "5:" prefix is rewritten to unavailable instead
 /// of being trusted to fake a partial write.
 fn provider_error(error: String) -> String {
-    if let Some(rest) = error.strip_prefix("5:") {
+    // Redact here as well as at journal time: provider text may carry
+    // paths or secrets, and this error can reach both the journal and
+    // the caller.
+    redact_error_text(&if let Some(rest) = error.strip_prefix("5:") {
         format!("3:{rest}")
     } else if ["2:", "3:", "4:"].iter().any(|p| error.starts_with(p)) {
         error
     } else {
         format!("3: {error}")
-    }
+    })
 }
 
 fn read(p: &mut dyn SettingsProvider, id: &str, target: &str) -> Result<ObservedValue, String> {
-    let value = p.read(id, target).map_err(provider_error)?;
+    let mut value = p.read(id, target).map_err(provider_error)?;
     value.check(id, target)?;
+    // Canonicalize a legacy bare-float raw scalar at the boundary so the
+    // tagged form is the only spelling past this point.
+    value.normalize_raw();
     Ok(value)
+}
+
+/// Provider-boundary spelling of a value: the tagged raw form, resolved by
+/// adapters through `domain::volume_scalar`/`raw_scalar`. Never a bare
+/// float, whose raw meaning a JSON layer could strip.
+fn provider_value(_id: &str, value: &Value) -> Value {
+    value.clone()
+}
+
+fn provider_observed(observed: &ObservedValue) -> ObservedValue {
+    let mut observed = observed.clone();
+    observed.raw = provider_value(&observed.id, &observed.raw);
+    observed
 }
 
 fn recheck(p: &mut dyn SettingsProvider, before: &ObservedValue) -> Result<ObservedValue, String> {
@@ -172,10 +191,19 @@ impl Engine {
     }
     fn record(&mut self, lock: &WriteGuard, run: &Run, retention: usize) -> Result<(), String> {
         if retention == 0 {
+            // Session history is journaled in memory only, but it is
+            // still history: canonical raw form and redacted errors.
+            let mut run = run.clone();
+            run.normalize_raw();
+            for item in &mut run.items {
+                if let Some(error) = &item.error {
+                    item.error = Some(redact_error_text(error));
+                }
+            }
             if let Some(existing) = self.session.iter_mut().find(|item| item.id == run.id) {
-                *existing = run.clone();
+                *existing = run;
             } else {
-                self.session.insert(0, run.clone());
+                self.session.insert(0, run);
                 // Session history is bounded like stored history; never
                 // drop a pending journal to make room.
                 while self.session.len() > MAX_SESSION_RUNS {
@@ -211,13 +239,13 @@ impl Engine {
                     continue;
                 }
                 let b = &item.before;
-                item.error = Some(match read(p, &b.id, &b.target) {
+                item.error = Some(redact_error_text(&match read(p, &b.id, &b.target) {
                     Ok(now) => format!(
                         "Interrupted operation. Current reading is {}. Check before making changes.",
                         now.value
                     ),
                     Err(e) => format!("Interrupted operation. Cannot verify the result. {e}"),
-                });
+                }));
                 item.status = "uncertain".into();
             }
             run.finish();
@@ -287,9 +315,13 @@ impl Engine {
                     skipped.push(skip(&format!("Changed later. Kept {}{unit}.", now.value)));
                 }
                 Ok(now) => {
+                    // Restore the exact raw scalar in its tagged form:
+                    // raw 1.0 is 100%, never display 1%.
+                    let mut original = b.clone();
+                    original.normalize_raw();
                     let change = DraftChange {
                         before: now,
-                        value: b.raw.clone(),
+                        value: original.raw,
                     };
                     if !change.is_noop() {
                         changes.push(change)
@@ -330,20 +362,18 @@ impl Engine {
         if self.history()?.iter().any(|r| r.status == "pending") {
             return Err("4: Recover the interrupted operation first.".into());
         }
-        let mut changes: Vec<_> = changes.iter().filter(|c| !c.is_noop()).cloned().collect();
-        if changes.is_empty() {
-            return Err("2: Nothing to apply.".into());
-        }
-        if let Some(id) = undo_of {
-            let (eligible, _) = self.undo_plan(p, id)?;
-            if !changes.iter().all(|c| {
-                eligible
-                    .iter()
-                    .any(|e| e.before.unchanged(&c.before) && e.value == c.value)
-            }) {
-                return Err("4: Rollback eligibility changed. Review again.".into());
-            }
-        }
+        // Canonicalize legacy raw spellings, then validate every change
+        // before dropping no-ops: an unchanged but invalid, unmapped or
+        // provider-denied value must surface its error instead of being
+        // silently filtered out of the review.
+        let mut changes: Vec<_> = changes
+            .iter()
+            .cloned()
+            .map(|mut change| {
+                change.normalize_raw();
+                change
+            })
+            .collect();
         let mut seen = BTreeSet::new();
         for change in &changes {
             let b = &change.before;
@@ -364,12 +394,32 @@ impl Engine {
                 return Err("4: Confirm the volume increase or unmute separately.".into());
             }
         }
+        for change in &changes {
+            p.validate(
+                &change.before.id,
+                &change.before.target,
+                &provider_value(&change.before.id, &change.value),
+            )
+            .map_err(provider_error)?;
+        }
+        changes.retain(|c| !c.is_noop());
+        if changes.is_empty() {
+            return Err("2: Nothing to apply.".into());
+        }
+        if let Some(id) = undo_of {
+            let (eligible, _) = self.undo_plan(p, id)?;
+            if !changes.iter().all(|c| {
+                eligible.iter().any(|e| {
+                    e.before.unchanged(&c.before) && values_equal(&c.before.id, &e.value, &c.value)
+                })
+            }) {
+                return Err("4: Rollback eligibility changed. Review again.".into());
+            }
+        }
         changes.sort_by(|a, b| order(a).cmp(&order(b)));
         let mut levels = BTreeMap::new();
         for change in &mut changes {
             let b = &change.before;
-            p.validate(&b.id, &b.target, &change.value)
-                .map_err(provider_error)?;
             if b.id == "audio.mute" && change.value == false {
                 levels.insert(b.target.clone(), read(p, "audio.volume", &b.target)?);
             }
@@ -415,22 +465,27 @@ impl Engine {
                     recheck(p, expected)?;
                 }
                 recheck(p, b)?;
-                p.validate(&b.id, &b.target, &item.requested)
+                p.validate(&b.id, &b.target, &provider_value(&b.id, &item.requested))
                     .map_err(provider_error)
             })();
             if let Err(e) = result {
                 item.status = "failed".into();
-                item.error = Some(e);
+                item.error = Some(redact_error_text(&e));
             } else {
                 // Route the write error through provider_error too: a raw
                 // "5:" prefix must not turn an unchanged readback into an
                 // uncertain (partial-looking) outcome below.
                 let write = p
-                    .write(&b.id, &b.target, &item.requested)
+                    .write(&b.id, &b.target, &provider_value(&b.id, &item.requested))
                     .map_err(provider_error);
                 let readback = read(p, &b.id, &b.target);
                 match (write, readback) {
-                    (Ok(()), Ok(now)) if p.verified(&now, &item.requested) => {
+                    (Ok(()), Ok(now))
+                        if p.verified(
+                            &provider_observed(&now),
+                            &provider_value(&b.id, &item.requested),
+                        ) =>
+                    {
                         if b.id == "audio.volume" {
                             levels.insert(b.target.clone(), now.clone());
                         }
@@ -439,19 +494,19 @@ impl Engine {
                     }
                     (Err(e), Ok(now)) if now.unchanged(b) && !e.starts_with("5:") => {
                         item.status = "failed".into();
-                        item.error = Some(e);
+                        item.error = Some(redact_error_text(&e));
                     }
                     (result, reading) => {
                         item.status = "uncertain".into();
-                        item.error = Some(
-                            result
+                        item.error = Some(redact_error_text(
+                            &result
                                 .err()
                                 .or_else(|| reading.as_ref().err().cloned())
                                 .unwrap_or_else(|| {
                                     "Readback differs from the request. Check the current setting."
                                         .into()
                                 }),
-                        );
+                        ));
                         item.verified = reading.ok();
                     }
                 }
@@ -491,5 +546,10 @@ mod provider_error_tests {
         assert_eq!(provider_error("3: Gone.".into()), "3: Gone.");
         assert_eq!(provider_error("4: Changed.".into()), "4: Changed.");
         assert_eq!(provider_error("Denied".into()), "3: Denied");
+        // Paths and secrets never reach the journal or the caller.
+        assert_eq!(
+            provider_error(r"3: Failed C:\Users\Jane Doe\x.txt password=hunter2".into()),
+            "3: Failed [redacted] password=[redacted]"
+        );
     }
 }

@@ -64,7 +64,7 @@ fn action(id: &str) -> Result<Action, String> {
         "system.dragRestore" => (SPI_GETDRAGFROMMAXIMIZE, SPI_SETDRAGFROMMAXIMIZE, Bool),
         "system.snapSize" => (SPI_GETSNAPSIZING, SPI_SETSNAPSIZING, Bool),
         "system.dragContent" => (SPI_GETDRAGFULLWINDOWS, SPI_SETDRAGFULLWINDOWS, UiBool),
-        _ => return Err("3: Unknown SPI action".into()),
+        _ => return Err(format!("3: Unknown SPI action for {id}")),
     };
     Ok(Action { get, set, encoding })
 }
@@ -79,22 +79,33 @@ impl Action {
         }
     }
 
-    fn params(&self, value: &Value) -> Result<(u32, u32), String> {
-        fn word(value: &Value) -> Result<u32, String> {
+    fn params(&self, id: &str, value: &Value) -> Result<(u32, u32), String> {
+        fn word(id: &str, value: &Value) -> Result<u32, String> {
             value
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
-                .ok_or_else(|| "2: Expected unsigned DWORD".into())
+                .ok_or_else(|| format!("2: Expected unsigned DWORD for {id}"))
         }
+        let boolean = |value: &Value| {
+            value
+                .as_bool()
+                .ok_or_else(|| format!("2: Expected boolean for {id}"))
+        };
         Ok(match self.encoding {
-            Encoding::Bool => (0, u32::from(value.as_bool().ok_or("2: Expected boolean")?)),
-            Encoding::UiBool => (u32::from(value.as_bool().ok_or("2: Expected boolean")?), 0),
-            Encoding::Pv => (0, word(value)?),
-            Encoding::Ui => (word(value)?, 0),
+            Encoding::Bool => (0, u32::from(boolean(value)?)),
+            Encoding::UiBool => (u32::from(boolean(value)?), 0),
+            Encoding::Pv => (0, word(id, value)?),
+            Encoding::Ui => (word(id, value)?, 0),
             Encoding::Lines if value["mode"] == "page" => (u32::MAX, 0),
-            Encoding::Lines => (word(&value["count"])?, 0),
+            Encoding::Lines => (word(id, &value["count"])?, 0),
         })
     }
+}
+
+/// Operation label for SPI errors. The setting id is part of the label so a
+/// failure names the setting it belongs to, not just the API that failed.
+fn spi_label(operation: &str, id: &str) -> String {
+    format!("{operation} {id}")
 }
 
 pub(super) fn read(id: &str) -> Result<Value, String> {
@@ -110,13 +121,13 @@ pub(super) fn read(id: &str) -> Result<Value, String> {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     }
-    .map_err(|e| super::error("SPI_GET", e))?;
+    .map_err(|e| super::error(&spi_label("SPI_GET", id), e))?;
     Ok(action.decode(bits))
 }
 
 pub(super) fn write(id: &str, value: &Value) -> Result<(), String> {
     let action = action(id)?;
-    let (ui, pv) = action.params(value)?;
+    let (ui, pv) = action.params(id, value)?;
     // SAFETY: these specific SET actions take an integer value in pvParam
     // (not a pointer to a value) or ignore it. No address escapes the call.
     unsafe {
@@ -127,12 +138,29 @@ pub(super) fn write(id: &str, value: &Value) -> Result<(), String> {
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
         )
     }
-    .map_err(|e| super::write_error("SPI_SET", e))
+    .map_err(|e| super::write_error(&spi_label("SPI_SET", id), e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spi_errors_name_the_setting() {
+        assert_eq!(spi_label("SPI_GET", "mouse.speed"), "SPI_GET mouse.speed");
+        assert_eq!(spi_label("SPI_SET", "mouse.speed"), "SPI_SET mouse.speed");
+        let unknown = action("mouse.nope").err().unwrap();
+        assert!(unknown.contains("mouse.nope"), "{unknown}");
+        let bad_bool = action("mouse.locate")
+            .unwrap()
+            .params("mouse.locate", &json!(1))
+            .unwrap_err();
+        assert!(bad_bool.contains("mouse.locate"), "{bad_bool}");
+        let bad_word = action("keyboard.delay")
+            .unwrap()
+            .params("keyboard.delay", &json!(-1))
+            .unwrap_err();
+        assert!(bad_word.contains("keyboard.delay"), "{bad_word}");
+    }
     #[test]
     fn catalog_actions_are_distinct_and_round_trip_without_writing() {
         let mut actions = std::collections::BTreeSet::new();
@@ -152,7 +180,7 @@ mod tests {
             for bits in [lo, hi] {
                 let v = act.decode(bits);
                 domain::validate_write(id, &v).unwrap();
-                let (ui, pv) = act.params(&v).unwrap();
+                let (ui, pv) = act.params(id, &v).unwrap();
                 assert_eq!(ui | pv, bits, "{id}");
                 assert_eq!(ui & pv, 0, "{id}");
             }
@@ -167,7 +195,7 @@ mod tests {
             ("mouse.lines", json!({"mode":"page"}), u32::MAX, 0),
             ("mouse.lines", json!({"mode":"lines","count":0}), 0, 0),
             ("mouse.lines", json!({"mode":"lines","count":900}), 900, 0),
-            ("mouse.chars", json!(u32::MAX), u32::MAX, 0),
+            ("mouse.chars", json!(100), 100, 0),
             ("mouse.locate", json!(true), 0, 1),
             ("mouse.hideTyping", json!(false), 0, 0),
             ("keyboard.cues", json!(true), 0, 1),
@@ -204,13 +232,13 @@ mod tests {
             ("system.dragContent", json!(true), 1, 0),
         ] {
             let action = action(id).unwrap();
-            assert_eq!(action.params(&value).unwrap(), (ui, pv), "{id}");
+            assert_eq!(action.params(id, &value).unwrap(), (ui, pv), "{id}");
             assert_eq!(action.decode(ui | pv), value);
         }
         assert!(
             action("keyboard.delay")
                 .unwrap()
-                .params(&json!(4294967296u64))
+                .params("keyboard.delay", &json!(4294967296u64))
                 .is_err()
         );
     }

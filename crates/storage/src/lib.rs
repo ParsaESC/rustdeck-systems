@@ -2,7 +2,7 @@
 //! file lock that protects provider writes. Read-only clients can still inspect history.
 pub mod portable;
 mod sqlite;
-use domain::{Profile, Run, normalize, validate_profile, validate_run};
+use domain::{Profile, Run, normalize, redact_error_text, validate_profile, validate_run};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sqlite::Db;
@@ -30,11 +30,48 @@ pub struct Store {
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<String, String> {
-    serde_json::to_string(v).map_err(|_| "Could not serialize local data.".into())
+    serde_json::to_string(v).map_err(|_| "3: Could not serialize local data.".into())
 }
 fn decode<T: DeserializeOwned>(s: String) -> Result<T, String> {
     serde_json::from_str(&s)
-        .map_err(|_| "Invalid local data. Back up the data folder before restoring it.".into())
+        .map_err(|_| "3: Invalid local data. Back up the data folder before restoring it.".into())
+}
+
+/// Resolve a path for containment checks: make it absolute, canonicalize
+/// the longest existing ancestor (resolving symlinks and `..` there), then
+/// append the not-yet-existing remainder with `.`/`..` folded lexically.
+/// A destination in a subfolder that does not exist yet, or reached
+/// through a symlinked parent, still resolves inside its real folder.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    for ancestor in absolute.ancestors() {
+        if let Ok(canonical) = fs::canonicalize(ancestor) {
+            let mut resolved = canonical;
+            for component in absolute
+                .strip_prefix(ancestor)
+                .unwrap_or(Path::new(""))
+                .components()
+            {
+                match component {
+                    Component::Normal(part) => resolved.push(part),
+                    Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    Component::CurDir => {}
+                    // A root/prefix can only appear in the existing part,
+                    // which canonicalize already handled.
+                    Component::RootDir | Component::Prefix(_) => return None,
+                }
+            }
+            return Some(resolved);
+        }
+    }
+    None
 }
 
 pub struct WriteGuard(File);
@@ -66,7 +103,7 @@ impl Store {
                     .is_empty()
                 {
                     return Err(
-                        "Unrecognized database. Back up the data folder before restoring it."
+                        "3: Unrecognized database. Back up the data folder before restoring it."
                             .into(),
                     );
                 }
@@ -82,11 +119,11 @@ impl Store {
         }
         if db.query("PRAGMA user_version", &[])? != ["1"] {
             return Err(
-                "Unsupported database version. Open it with a compatible app version.".into(),
+                "3: Unsupported database version. Open it with a compatible app version.".into(),
             );
         }
         if db.query("PRAGMA quick_check(1)", &[])? != ["ok"] {
-            return Err("Damaged database. Restore a backup before applying changes.".into());
+            return Err("3: Damaged database. Restore a backup before applying changes.".into());
         }
         store.retention()?;
         Ok(store)
@@ -200,7 +237,7 @@ impl Store {
             return Ok(());
         };
         let corrupt = || {
-            "Unable to read the saved rules. Back up the data folder before restoring it."
+            "3: Unable to read the saved rules. Back up the data folder before restoring it."
                 .to_string()
         };
         let mut rules: Value = serde_json::from_str(&raw).map_err(|_| corrupt())?;
@@ -268,12 +305,27 @@ impl Store {
             .db
             .query("SELECT body FROM runs ORDER BY seq DESC", &[])?
         {
-            match decode::<Run>(row).and_then(|r| validate_run(&r).map(|()| r)) {
+            // Decode migrates legacy raw scalars and the legacy
+            // partial-plus-uncertain status; sanitize journaled errors
+            // again on read so pre-redaction rows never surface paths or
+            // secrets, even before they are rewritten.
+            match decode::<Run>(row).and_then(|mut r| {
+                r.normalize_raw();
+                Self::sanitize_errors(&mut r);
+                validate_run(&r).map(|()| r)
+            }) {
                 Ok(run) => good.push(run),
                 Err(_) => corrupt += 1,
             }
         }
         Ok((good, corrupt))
+    }
+    fn sanitize_errors(run: &mut Run) {
+        for item in &mut run.items {
+            if let Some(error) = &item.error {
+                item.error = Some(redact_error_text(error));
+            }
+        }
     }
     /// (corrupt profiles, corrupt history entries) currently isolated.
     pub fn corrupt_rows(&self) -> Result<(usize, usize), String> {
@@ -369,12 +421,21 @@ impl Store {
         })
     }
     pub fn export_profile(&self, name: &str, path: &Path, overwrite: bool) -> Result<(), String> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-            && fs::canonicalize(parent).ok() == fs::canonicalize(&self.dir).ok()
-        {
+        if self.is_in_data_dir(path) {
             return Err("2: Choose a destination outside the app data folder.".into());
         }
         portable::write(&self.profile(name)?, path, overwrite)
+    }
+    /// True when `path` is the app data folder or anywhere inside it,
+    /// after resolving symlinks and `.`/`..` in the part that exists.
+    /// Exporting into a subfolder would put a portable profile where a
+    /// data clear or backup restore can silently take it along, exactly
+    /// as exporting into the folder itself would.
+    fn is_in_data_dir(&self, path: &Path) -> bool {
+        let Some(dir) = resolve_path(&self.dir) else {
+            return false;
+        };
+        resolve_path(path).is_some_and(|dest| dest.starts_with(&dir))
     }
     pub fn history(&self) -> Result<Vec<Run>, String> {
         Ok(self.scan_history()?.0)
@@ -382,11 +443,16 @@ impl Store {
     /// Rewriting a run updates it in place. Keep insert order even across clock changes.
     pub fn record(&self, _guard: &WriteGuard, run: &Run, retention: usize) -> Result<(), String> {
         if retention == 0 {
-            return Err("History is disabled.".into());
+            return Err("2: History is disabled.".into());
         }
-        validate_run(run)?;
+        // Journal only the canonical raw spelling and redacted error text,
+        // whoever constructed the run.
+        let mut run = run.clone();
+        run.normalize_raw();
+        Self::sanitize_errors(&mut run);
+        validate_run(&run)?;
         self.db.transaction(||{
-            self.db.execute("INSERT INTO runs (id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",&[&run.id,&encode(run)?])?;
+            self.db.execute("INSERT INTO runs (id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",&[&run.id,&encode(&run)?])?;
             if run.status!="pending" {self.trim(retention)?}
             Ok(())
         })
@@ -402,9 +468,9 @@ impl Store {
         match values.as_slice() {
             [s] => match s.parse::<usize>() {
                 Ok(n @ (0 | 10 | 30 | 100)) => Ok(n),
-                _ => Err("Invalid retention policy.".into()),
+                _ => Err("3: Invalid retention policy.".into()),
             },
-            _ => Err("Missing retention policy.".into()),
+            _ => Err("3: Missing retention policy.".into()),
         }
     }
     pub fn epoch(&self) -> Result<u64, String> {
@@ -412,7 +478,7 @@ impl Store {
             .query("SELECT epoch FROM policy", &[])?
             .first()
             .and_then(|s| s.parse().ok())
-            .ok_or("Invalid history epoch.".into())
+            .ok_or("3: Invalid history epoch.".into())
     }
     pub fn set_retention(&self, count: usize) -> Result<(), String> {
         if !matches!(count, 0 | 10 | 30 | 100) {
@@ -780,5 +846,139 @@ mod tests {
             .execute("INSERT INTO runs (id,body) VALUES('bad','not json')", &[])
             .unwrap();
         store.clear(true).unwrap();
+    }
+    #[test]
+    fn export_refuses_the_data_folder_and_its_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let store = Store::open(&data).unwrap();
+        store
+            .save_profile(None, &profile_with_setting("One"))
+            .unwrap();
+        let sub = data.join("sub");
+        fs::create_dir(&sub).unwrap();
+        for blocked in [
+            data.join("profile.json"),
+            sub.join("profile.json"),
+            data.join("not-yet").join("deeper").join("profile.json"),
+            data.clone(),
+            dir.path()
+                .join("outside")
+                .join("..")
+                .join("data")
+                .join("sub")
+                .join("profile.json"),
+        ] {
+            let error = store.export_profile("One", &blocked, true).unwrap_err();
+            assert!(error.starts_with("2:"), "{blocked:?}: {error}");
+            assert!(!blocked.is_file(), "{blocked:?} was written");
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&sub, &link).unwrap();
+            assert!(
+                store
+                    .export_profile("One", &link.join("profile.json"), true)
+                    .unwrap_err()
+                    .starts_with("2:")
+            );
+            assert!(!sub.join("profile.json").exists());
+        }
+        // Siblings, including a name that merely shares a prefix, are fine.
+        for allowed in [
+            dir.path().join("profile.json"),
+            dir.path().join("data-backup.json"),
+        ] {
+            store.export_profile("One", &allowed, false).unwrap();
+            assert!(allowed.is_file());
+        }
+        let sibling = dir.path().join("data2");
+        fs::create_dir(&sibling).unwrap();
+        store
+            .export_profile("One", &sibling.join("profile.json"), false)
+            .unwrap();
+    }
+    #[test]
+    fn journaled_runs_are_canonicalized_and_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let item = domain::RunItem {
+            before: domain::ObservedValue {
+                id: "audio.volume".into(),
+                target: "A".into(),
+                value: json!(100),
+                raw: json!(1.0),
+                time: 1,
+            },
+            requested: json!(1.0),
+            verified: None,
+            status: "uncertain".into(),
+            error: Some(r"3: Write failed at C:\Users\Jane Doe\secret.txt password=hunter2".into()),
+        };
+        let run = Run {
+            id: "r1".into(),
+            time: 1,
+            source: "test".into(),
+            profile: None,
+            undo_of: None,
+            items: vec![item],
+            status: "uncertain".into(),
+        };
+        let guard = store.lock().unwrap();
+        store.record(&guard, &run, 30).unwrap();
+        drop(guard);
+        let stored = store.history().unwrap();
+        assert_eq!(stored[0].items[0].before.raw, domain::raw_scalar_value(1.0));
+        assert_eq!(stored[0].items[0].requested, domain::raw_scalar_value(1.0));
+        assert_eq!(
+            stored[0].items[0].error.as_deref(),
+            Some("3: Write failed at [redacted] password=[redacted]")
+        );
+        // A pre-tag, pre-redaction row with the legacy partial spelling
+        // migrates on read instead of being isolated as corrupt.
+        store.db.execute(
+            "INSERT INTO runs (id,body) VALUES('legacy',?1)",
+            &[r#"{"id":"legacy","time":1,"source":"test","profile":null,"undo_of":null,"items":[{"before":{"id":"mouse.speed","target":"user","value":10,"raw":10,"time":1},"requested":7,"verified":{"id":"mouse.speed","target":"user","value":7,"raw":7,"time":2},"status":"verified","error":null},{"before":{"id":"audio.volume","target":"A","value":100,"raw":1,"time":1},"requested":32,"verified":null,"status":"uncertain","error":"3: Failed /home/jane/secret token=abc"}],"status":"partial"}"#],
+        ).unwrap();
+        let history = store.history().unwrap();
+        let legacy = history.iter().find(|r| r.id == "legacy").unwrap();
+        assert_eq!(legacy.status, "uncertain");
+        assert_eq!(legacy.items[1].before.raw, domain::raw_scalar_value(1.0));
+        assert_eq!(
+            legacy.items[1].error.as_deref(),
+            Some("3: Failed [redacted] token=[redacted]")
+        );
+        assert_eq!(store.corrupt_rows().unwrap(), (0, 0));
+    }
+    #[test]
+    fn storage_errors_carry_typed_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let guard = store.lock().unwrap();
+        let run = Run {
+            id: "r".into(),
+            time: 1,
+            source: "test".into(),
+            profile: None,
+            undo_of: None,
+            items: Vec::new(),
+            status: "failed".into(),
+        };
+        assert!(store.record(&guard, &run, 0).unwrap_err().starts_with("2:"));
+        drop(guard);
+        store
+            .db
+            .execute("UPDATE policy SET retention=7", &[])
+            .unwrap();
+        assert!(store.retention().unwrap_err().starts_with("3:"));
+        store.db.execute("DELETE FROM policy", &[]).unwrap();
+        assert!(store.retention().unwrap_err().starts_with("3:"));
+        assert!(store.epoch().unwrap_err().starts_with("3:"));
+        assert!(
+            decode::<Profile>("not json".into())
+                .unwrap_err()
+                .starts_with("3:")
+        );
     }
 }

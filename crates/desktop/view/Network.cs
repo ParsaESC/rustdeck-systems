@@ -16,7 +16,8 @@ public partial class View {
  int meterEpoch;
  bool live,reading,showBytes,meterFailed;
  string meterId;
- long previousRx,previousTx,previousTick;
+ ulong previousRx,previousTx;
+ long previousTick;
  int windowSamples=60,budgetMb;
  double activeSeconds,downloadBytes,uploadBytes,peakDownload,peakUpload;
  // No IP addresses, adapter labels or absolute timestamps belong in the sample log.
@@ -125,21 +126,27 @@ public partial class View {
   // A queued sample is stale by the time a newer one is due; coalesce
   // it behind search and ordinary actions instead of blocking them.
   work.Enqueue(2,"counters",delegate{
+   // Timestamp before the read, not after it returns: the interval
+   // between samples must measure when counters were taken, without
+   // the bridge round trip inflating one sample and shrinking the next.
+   long now=Stopwatch.GetTimestamp();
    D result;
    try{result=Call(new{a="counters",v=id});}
    catch(Exception){result=null;}
-   long now=Stopwatch.GetTimestamp();
    Dispatcher.BeginInvoke(new Action(delegate{
     reading=false;
     if(quitting||gen!=meterEpoch||!live)return;
-    long rx,tx;
-    if(!long.TryParse(S(result,"rx"),out rx)||!long.TryParse(S(result,"tx"),out tx)){
+    // Counters arrive as decimal strings (see counters_json in
+    // main.rs): as JSON numbers they would pass through a double and
+    // lose precision above 2^53. Parse them as exact u64 values.
+    ulong rx,tx;
+    if(!ulong.TryParse(S(result,"rx"),out rx)||!ulong.TryParse(S(result,"tx"),out tx)){
      StopMeter();meterFailed=true;RefreshMeter();return;
     }
     // Skip a baseline after resume, counter reset, sleep or a long worker stall.
     double seconds=(now-previousTick)/(double)Stopwatch.Frequency;
     if(previousTick>0&&seconds>0&&seconds<=4&&rx>=previousRx&&tx>=previousTx){
-     long down=rx-previousRx,up=tx-previousTx;
+     ulong down=rx-previousRx,up=tx-previousTx;
      activeSeconds+=seconds;downloadBytes+=down;uploadBytes+=up;
      var point=new MeterPoint{Seconds=activeSeconds,Duration=seconds,Download=down*8e-6/seconds,Upload=up*8e-6/seconds};
      peakDownload=Math.Max(peakDownload,point.Download);peakUpload=Math.Max(peakUpload,point.Upload);

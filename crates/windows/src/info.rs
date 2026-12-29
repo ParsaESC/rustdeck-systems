@@ -1,5 +1,5 @@
 //! Read-only probes. A failed probe does not replace adjacent results.
-use super::error;
+use super::{Apartment, error};
 use windows::{
     Networking::Connectivity::NetworkInformation,
     System::Profile::AnalyticsInfo,
@@ -88,6 +88,10 @@ fn battery_text(status: &SYSTEM_POWER_STATUS, fa: bool) -> String {
 }
 
 fn build() -> Result<String, String> {
+    // WinRT activation needs an apartment on this thread. Initialize it
+    // explicitly here instead of relying on the caller's provider, and let
+    // the guard balance it with RoUninitialize on drop.
+    let _apartment = Apartment::new()?;
     let family = AnalyticsInfo::VersionInfo()
         .and_then(|v| v.DeviceFamilyVersion())
         .map_err(|e| error("DeviceFamilyVersion", e))?
@@ -133,6 +137,8 @@ fn storage() -> Result<String, String> {
 }
 
 fn network(fa: bool) -> Result<String, String> {
+    // Explicit apartment for the WinRT call below; see build().
+    let _apartment = Apartment::new()?;
     // Query only the preferred local connection profile. Do not fetch an
     // SSID, enumerate networks, or send a connectivity probe.
     let profile = NetworkInformation::GetInternetConnectionProfile()
@@ -182,6 +188,37 @@ fn display_name(target: &DISPLAYCONFIG_PATH_TARGET_INFO, index: usize, fa: bool)
     format!("{} {}", if fa { "نمایشگر" } else { "Display" }, index + 1)
 }
 
+/// Upper bounds for one display-topology snapshot. The counts come from the
+/// OS, so they are validated before they size an allocation: a corrupt or
+/// hostile count must produce an honest error, not a huge allocation. The
+/// caps are far above any real active-path topology (a video wall has tens
+/// of paths, with roughly two mode records per path).
+const MAX_DISPLAY_PATHS: u32 = 1024;
+const MAX_DISPLAY_MODES: u32 = 4096;
+
+fn display_counts(paths: u32, modes: u32, fa: bool) -> Result<(usize, usize), String> {
+    if paths == 0 || modes == 0 {
+        return Err("3: No active displays".into());
+    }
+    if paths > MAX_DISPLAY_PATHS || modes > MAX_DISPLAY_MODES {
+        return Err(if fa {
+            format!(
+                "3: پیکربندی نمایشگر برای خواندن ایمن بیش از حد بزرگ است ({paths} مسیر، {modes} حالت)"
+            )
+        } else {
+            format!(
+                "3: Display configuration too large to read safely ({paths} paths, {modes} modes)"
+            )
+        });
+    }
+    Ok((paths as usize, modes as usize))
+}
+
+/// Counts returned by QueryDisplayConfig must fit the buffers it was given.
+fn returned_counts_fit(paths: u32, modes: u32, path_cap: usize, mode_cap: usize) -> bool {
+    paths as usize <= path_cap && modes as usize <= mode_cap
+}
+
 fn displays(fa: bool) -> Result<String, String> {
     let flags = QDC_ONLY_ACTIVE_PATHS;
     // Buffer sizes can change during hot-plug. Bound retries to avoid
@@ -193,11 +230,9 @@ fn displays(fa: bool) -> Result<String, String> {
         unsafe { GetDisplayConfigBufferSizes(flags, &mut np, &mut nm) }
             .ok()
             .map_err(|e| error("GetDisplayConfigBufferSizes", e))?;
-        if np == 0 || nm == 0 {
-            return Err("3: No active displays".into());
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let (path_cap, mode_cap) = display_counts(np, nm, fa)?;
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_cap];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_cap];
         // SAFETY: buffers match both input counts. The topology ID must be
         // null when requesting active paths.
         let result = unsafe {
@@ -215,6 +250,9 @@ fn displays(fa: bool) -> Result<String, String> {
         }
         if result != ERROR_SUCCESS {
             return Err(format!("3: QueryDisplayConfig ({})", result.0));
+        }
+        if !returned_counts_fit(np, nm, paths.len(), modes.len()) {
+            return Err("3: Display configuration is changing. Refresh again.".into());
         }
         modes.truncate(nm as usize);
         let mut list = Vec::new();
@@ -281,6 +319,31 @@ pub(super) fn one(key: &str, fa: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_counts_are_capped_before_allocating() {
+        assert_eq!(display_counts(1, 2, false).unwrap(), (1, 2));
+        assert_eq!(
+            display_counts(MAX_DISPLAY_PATHS, MAX_DISPLAY_MODES, false).unwrap(),
+            (MAX_DISPLAY_PATHS as usize, MAX_DISPLAY_MODES as usize)
+        );
+        // One past each cap, and the largest count the OS could report, are
+        // honest errors that name the counts instead of sizing a Vec.
+        for (paths, modes) in [
+            (MAX_DISPLAY_PATHS + 1, 2),
+            (1, MAX_DISPLAY_MODES + 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            let err = display_counts(paths, modes, false).unwrap_err();
+            assert!(err.contains(&paths.to_string()), "{err}");
+            assert!(err.contains(&modes.to_string()), "{err}");
+            assert!(display_counts(paths, modes, true).is_err());
+        }
+        assert!(display_counts(0, 2, false).is_err());
+        assert!(display_counts(1, 0, false).is_err());
+        assert!(returned_counts_fit(2, 4, 2, 4));
+        assert!(!returned_counts_fit(3, 4, 2, 4));
+        assert!(!returned_counts_fit(2, 5, 2, 4));
+    }
     #[test]
     fn battery_absence_is_distinct_from_unknown() {
         let mut s = SYSTEM_POWER_STATUS {

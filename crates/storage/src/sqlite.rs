@@ -67,15 +67,15 @@ fn db_error(code: i32) -> String {
         5 | 6 => "4: Local database is busy. Close other writers and try again.".into(),
         8 | 13 | 14 => "3: Cannot save the local journal. Check disk space and permissions.".into(),
         _ => format!(
-            "SQLite error {code}. Close the app, back up the data folder and restore a known-good copy."
+            "3: SQLite error {code}. Close the app, back up the data folder and restore a known-good copy."
         ),
     }
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let name = CString::new(path.to_str().ok_or("Invalid database path.")?)
-            .map_err(|_| "Invalid database path.")?;
+        let name = CString::new(path.to_str().ok_or("3: Invalid database path.")?)
+            .map_err(|_| "3: Invalid database path.")?;
         let mut ptr_db = ptr::null_mut();
         // SAFETY: The NUL-terminated UTF-8 name and out-parameter live through open.
         let code = unsafe {
@@ -113,17 +113,27 @@ impl Db {
             sqlite3_prepare_v2(
                 self.0,
                 sql.as_ptr(),
-                sql.len().try_into().map_err(|_| "SQL too long")?,
+                sql.len().try_into().map_err(|_| "3: SQL too long.")?,
                 &mut handle,
                 ptr::null_mut(),
             )
         };
-        if code != OK || handle.is_null() {
+        // sqlite3_prepare_v2 may return a non-null statement even on
+        // error; it must still be finalized. Take ownership before
+        // checking the code so Drop finalizes on every path.
+        let stmt = (!handle.is_null()).then(|| Statement(handle));
+        if code != OK {
             return Err(db_error(code));
         }
-        let stmt = Statement(handle);
+        let Some(stmt) = stmt else {
+            // Empty SQL prepares to a null statement with SQLITE_OK.
+            return Err("3: Empty local database statement.".into());
+        };
         for (i, p) in params.iter().enumerate() {
-            let len = p.len().try_into().map_err(|_| "Setting data too large.")?;
+            let len = p
+                .len()
+                .try_into()
+                .map_err(|_| "2: Setting data too large.")?;
             // SAFETY: SQLITE_STATIC (None) borrows UTF-8 bytes from params.
             // Params are valid for this entire call and stmt is finalized before return.
             let code = unsafe { sqlite3_bind_text(stmt.0, i as i32 + 1, p.as_ptr(), len, None) };
@@ -141,12 +151,12 @@ impl Db {
                         let data = sqlite3_column_text(stmt.0, 0);
                         let len = sqlite3_column_bytes(stmt.0, 0);
                         if data.is_null() || len < 0 {
-                            return Err("Missing local database field.".into());
+                            return Err("3: Missing local database field.".into());
                         }
                         let bytes = std::slice::from_raw_parts(data, len as usize);
                         rows.push(
                             std::str::from_utf8(bytes)
-                                .map_err(|_| "Invalid local database text.")?
+                                .map_err(|_| "3: Invalid local database text.")?
                                 .to_owned(),
                         );
                     }

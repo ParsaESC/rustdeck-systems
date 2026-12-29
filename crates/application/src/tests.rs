@@ -5,6 +5,7 @@ use tempfile::{TempDir, tempdir};
 struct TestProvider {
     data: BTreeMap<(String, String), ObservedValue>,
     fail: String,
+    fail_error: String,
     denied: String,
     vanish: String,
     writes: Vec<String>,
@@ -13,7 +14,7 @@ struct TestProvider {
 impl TestProvider {
     fn set(&mut self, id: &str, target: &str, value: Value) {
         let raw = if id == "audio.volume" {
-            json!(value.as_f64().unwrap() / 100.)
+            domain::raw_scalar_value(value.as_f64().unwrap() / 100.)
         } else {
             value.clone()
         };
@@ -51,15 +52,20 @@ impl SettingsProvider for TestProvider {
     fn write(&mut self, id: &str, target: &str, value: &Value) -> Result<(), String> {
         self.writes.push(id.into());
         if self.fail == id {
-            return Err("Denied".into());
+            return Err(if self.fail_error.is_empty() {
+                "Denied".into()
+            } else {
+                self.fail_error.clone()
+            });
         }
         if self.vanish == id {
             self.data.remove(&(id.into(), target.into()));
             return Ok(());
         }
         self.set(id, target, domain::display_value(id, value));
-        if id == "audio.volume" && value.is_f64() {
-            self.data.get_mut(&(id.into(), target.into())).unwrap().raw = value.clone()
+        if id == "audio.volume" && domain::raw_scalar(value).is_some() {
+            self.data.get_mut(&(id.into(), target.into())).unwrap().raw =
+                domain::normalize_value(id, value)
         }
         if let Some((id, target, value)) = self.after_write.take() {
             self.set(id, target, value)
@@ -181,7 +187,7 @@ fn raw_volume_conflicts_and_unmute_order() {
     p.data
         .get_mut(&("audio.volume".into(), "A".into()))
         .unwrap()
-        .raw = json!(0.321);
+        .raw = domain::raw_scalar_value(0.321);
     let (undo, reasons) = e.undo_plan(&mut p, &run.id).unwrap();
     assert_eq!(undo.len(), 1);
     assert_eq!(reasons.len(), 1);
@@ -204,7 +210,7 @@ fn raw_volume_conflicts_and_unmute_order() {
 #[test]
 fn raw_volume_undo_survives_reload() {
     let (mut e, mut p, dir) = setup();
-    let exact = json!(0.623_103_4_f32);
+    let exact = domain::raw_scalar_value(f64::from(0.623_103_4_f32));
     p.data
         .get_mut(&("audio.volume".into(), "A".into()))
         .unwrap()
@@ -285,7 +291,9 @@ fn recovery_never_replays_an_interrupted_change() {
     drop(e);
     let mut e = Engine::open_at(dir.path()).unwrap();
     let recovered = e.recover(&mut p).unwrap();
-    assert_eq!(recovered[0].status, "partial");
+    // Two verified items plus one uncertain: uncertain dominates so the
+    // unverified item is not hidden under "partial".
+    assert_eq!(recovered[0].status, "uncertain");
     assert_eq!(recovered[0].items[2].status, "uncertain");
     assert_eq!(e.undo_plan(&mut p, &run.id).unwrap().0.len(), 2);
     assert!(e.recover(&mut p).unwrap().is_empty());
@@ -461,4 +469,123 @@ fn profile_and_rules_operations_are_all_or_nothing() {
     let rules = e.get("automations").unwrap().unwrap();
     assert_eq!(rules[0]["profile"], "");
     assert_eq!(rules[0]["enabled"], false);
+}
+
+#[test]
+fn noops_are_validated_before_being_dropped() {
+    let (mut e, mut p, _dir) = setup();
+    // A valid no-op alone is still "nothing to apply", and a valid no-op
+    // alongside a real change is dropped without being journaled.
+    let noop = p.draft("mouse.speed", "user", json!(10));
+    assert!(
+        e.apply(&mut p, &[noop], "test", None, None, false)
+            .unwrap_err()
+            .starts_with("2:")
+    );
+    let change = p.draft("mouse.speed", "user", json!(7));
+    // (Same setting twice would be a duplicate; use another setting.)
+    let lines_noop = p.draft("mouse.lines", "user", json!({"mode":"lines","count":3}));
+    let run = e
+        .apply(&mut p, &[lines_noop, change], "test", None, None, false)
+        .unwrap();
+    assert_eq!(run.items.len(), 1);
+    assert_eq!(p.writes, ["mouse.speed"]);
+    // An unchanged but invalid value errors instead of vanishing: the
+    // reading itself is outside the domain, so it cannot be restored.
+    p.data.insert(
+        ("mouse.chars".into(), "user".into()),
+        ObservedValue {
+            id: "mouse.chars".into(),
+            target: "user".into(),
+            value: json!(500),
+            raw: json!(500),
+            time: 1,
+        },
+    );
+    let invalid_noop = p.draft("mouse.chars", "user", json!(500));
+    assert!(invalid_noop.is_noop());
+    assert!(
+        e.apply(&mut p, &[invalid_noop], "test", None, None, false)
+            .unwrap_err()
+            .starts_with("2:")
+    );
+    // An unchanged value the provider denies (managed policy) errors too,
+    // even when another change in the review is fine.
+    p.set("mouse.speed", "user", json!(10));
+    p.denied = "mouse.lines".into();
+    let denied_noop = p.draft("mouse.lines", "user", json!({"mode":"lines","count":3}));
+    let change = p.draft("mouse.speed", "user", json!(7));
+    assert!(
+        e.apply(&mut p, &[denied_noop, change], "test", None, None, false)
+            .unwrap_err()
+            .starts_with("3:")
+    );
+    assert_eq!(p.writes, ["mouse.speed"]);
+    // An unmapped portable audio target is rejected even when unchanged.
+    p.denied.clear();
+    let portable_noop = DraftChange {
+        before: ObservedValue {
+            id: "audio.volume".into(),
+            target: "output:1".into(),
+            value: json!(62),
+            raw: domain::raw_scalar_value(0.62),
+            time: 1,
+        },
+        value: json!(62),
+    };
+    assert!(portable_noop.is_noop());
+    assert!(
+        e.apply(&mut p, &[portable_noop], "test", None, None, false)
+            .unwrap_err()
+            .starts_with("4:")
+    );
+}
+
+#[test]
+fn full_volume_undo_restores_100_percent_not_1() {
+    let (mut e, mut p, dir) = setup();
+    p.set("audio.volume", "A", json!(100));
+    assert_eq!(
+        p.read("audio.volume", "A").unwrap().raw,
+        domain::raw_scalar_value(1.0)
+    );
+    let change = p.draft("audio.volume", "A", json!(32));
+    let run = apply(&mut e, &mut p, &[change]);
+    assert_eq!(p.read("audio.volume", "A").unwrap().value, 32);
+    // Reload from the journal: the undo value is the tagged raw scalar.
+    drop(e);
+    let mut e = Engine::open_at(dir.path()).unwrap();
+    let (undo, reasons) = e.undo_plan(&mut p, &run.id).unwrap();
+    assert!(reasons.is_empty(), "{reasons:?}");
+    assert_eq!(undo[0].value, domain::raw_scalar_value(1.0));
+    assert_eq!(
+        domain::display_value("audio.volume", &undo[0].value),
+        json!(100)
+    );
+    let undo_run = e
+        .apply(&mut p, &undo, "undo", None, Some(&run.id), true)
+        .unwrap();
+    assert_eq!(undo_run.status, "verified");
+    assert_eq!(undo_run.items[0].requested, domain::raw_scalar_value(1.0));
+    assert_eq!(p.read("audio.volume", "A").unwrap().value, 100);
+    assert_eq!(
+        p.read("audio.volume", "A").unwrap().raw,
+        domain::raw_scalar_value(1.0)
+    );
+}
+
+#[test]
+fn journaled_write_errors_are_redacted() {
+    let (mut e, mut p, _dir) = setup();
+    p.fail = "mouse.speed".into();
+    p.fail_error = r"3: Write failed at C:\Users\Jane Doe\secret.txt password=hunter2".into();
+    let change = p.draft("mouse.speed", "user", json!(7));
+    let run = apply(&mut e, &mut p, &[change]);
+    assert_eq!(run.status, "failed");
+    assert_eq!(
+        run.items[0].error.as_deref(),
+        Some("3: Write failed at [redacted] password=[redacted]")
+    );
+    let stored = e.history().unwrap();
+    assert_eq!(stored[0].items[0].error, run.items[0].error);
 }

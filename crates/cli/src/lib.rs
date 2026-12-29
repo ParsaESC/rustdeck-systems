@@ -967,6 +967,20 @@ mod tests {
         }
     }
     #[test]
+    fn uninstall_is_not_a_cli_argument() {
+        // `--uninstall` is the desktop entry point's standalone host
+        // contract only. Routed here (anywhere but as the sole
+        // argument) it must be an honest parse error, never a silent
+        // success or a swallowed flag on a real command.
+        for args in [
+            vec!["rustdeck", "--uninstall"],
+            vec!["rustdeck", "controls", "--uninstall"],
+            vec!["rustdeck", "--uninstall", "controls"],
+        ] {
+            assert!(Options::try_parse_from(&args).is_err(), "{args:?}");
+        }
+    }
+    #[test]
     fn advertised_controls_use_valid_inputs_in_both_languages() {
         let english = control_catalog(false);
         assert_eq!(

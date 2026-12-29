@@ -43,8 +43,13 @@ fn write_error(operation: &str, e: Error) -> String {
     )
 }
 
-/// !Send + !Sync, since apartment initialization and cleanup must be paired
-/// on the same thread, even when RoInitialize returns S_FALSE.
+/// Explicit WinRT/COM apartment for the calling thread. Every WinRT use in
+/// this crate holds one of these for the duration of the call instead of
+/// relying on an apartment some caller may have initialized. Guards may
+/// nest: each successful RoInitialize (including S_FALSE for an already
+/// initialized thread) is balanced by exactly one RoUninitialize on drop,
+/// on the same thread. !Send + !Sync, since initialization and cleanup
+/// must be paired on that thread.
 struct Apartment(PhantomData<Rc<()>>);
 impl Apartment {
     fn new() -> Result<Self, String> {
@@ -321,6 +326,20 @@ mod tests {
         assert!(dark != light);
     }
 
+    #[test]
+    fn apartment_guards_nest_and_balance() {
+        // Nested guards (provider plus a per-call WinRT probe) initialize
+        // and uninitialize in balance, and the thread can initialize again
+        // after the last guard drops.
+        {
+            let _outer = Apartment::new().unwrap();
+            {
+                let _inner = Apartment::new().unwrap();
+            }
+            let _again = Apartment::new().unwrap();
+        }
+        let _fresh = Apartment::new().unwrap();
+    }
     #[test]
     fn launcher_only_allows_catalog_suffixes() {
         assert!(settings_uri("display").is_ok());

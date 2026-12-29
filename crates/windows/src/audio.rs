@@ -171,20 +171,18 @@ pub(super) fn read(endpoint: &IAudioEndpointVolume, id: &str) -> Result<(Value, 
         }
         Ok((
             json!((scalar * 100.0).round() as u32),
-            json!(f64::from(scalar)),
+            domain::raw_scalar_value(f64::from(scalar)),
         ))
     }
 }
 
-// Integers are user percentages. Floats are raw recovery values from a previous read.
+// Integers are user percentages. Raw recovery values carry the explicit
+// tagged form; never infer raw from JSON int/float spelling.
 fn scalar(value: &Value) -> Result<f32, String> {
     domain::validate_write("audio.volume", value)?;
-    let v = value.as_f64().ok_or("2: Expected volume")?;
-    Ok(if value.is_f64() {
-        v as f32
-    } else {
-        (v / 100.0) as f32
-    })
+    domain::volume_scalar(value)
+        .map(|v| v as f32)
+        .ok_or_else(|| "2: Expected volume".to_owned())
 }
 
 pub(super) fn write(
@@ -211,7 +209,7 @@ pub(super) fn write(
 }
 
 pub(super) fn verified(endpoint: &IAudioEndpointVolume, raw: &Value, requested: &Value) -> bool {
-    let (Ok(goal), Some(actual)) = (scalar(requested), raw.as_f64()) else {
+    let (Ok(goal), Some(actual)) = (scalar(requested), domain::raw_scalar(raw)) else {
         return false;
     };
     let (mut index, mut count) = (0, 0);
@@ -220,7 +218,12 @@ pub(super) fn verified(endpoint: &IAudioEndpointVolume, raw: &Value, requested: 
         .is_ok()
         .then_some(count)
         .filter(|n| *n > 1 && index < *n);
-    matches_scalar(actual as f32, goal, requested.is_f64(), steps)
+    matches_scalar(
+        actual as f32,
+        goal,
+        domain::raw_scalar(requested).is_some(),
+        steps,
+    )
 }
 
 fn matches_scalar(actual: f32, goal: f32, restore: bool, steps: Option<u32>) -> bool {

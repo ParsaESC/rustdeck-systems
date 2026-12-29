@@ -31,6 +31,26 @@ unsafe extern "system" {
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+
+/// Largest dispatch response, in UTF-16 code units, that may cross to
+/// the view. Matches the `MaxJsonLength` the view's JSON parser is
+/// configured with in view/Bridge.cs; keep the two in sync. A response
+/// past the cap is replaced by an error the view can render instead of
+/// handing the parser a document it would reject with a raw exception
+/// (or allocating without bound on either side of the bridge). The
+/// message is bilingual because this boundary has no UI-language
+/// context, like the other boundary errors.
+const MAX_RESPONSE_UNITS: usize = 16_777_216;
+const RESPONSE_TOO_LARGE: &str = "The response was too large to display. The request itself may have completed; check the current state before repeating it. / پاسخ برای نمایش بیش از حد بزرگ بود. ممکن است خود درخواست انجام شده باشد؛ پیش از تکرار، وضعیت فعلی را بررسی کنید.";
+
+fn response_text(answer: &Value, limit: usize) -> String {
+    let text = answer.to_string();
+    if text.encode_utf16().count() > limit {
+        json!({"error":RESPONSE_TOO_LARGE}).to_string()
+    } else {
+        text
+    }
+}
 pub fn failure(s: &str) {
     // SAFETY: both UTF-16 buffers are terminated and live through MessageBoxW.
     unsafe {
@@ -52,7 +72,7 @@ extern "system" fn dispatch(p: *const u16, n: i32) -> *mut u16 {
         .map_err(|e| e.to_string())
         .and_then(super::handle)
         .unwrap_or_else(|e| json!({"error":e}));
-    let buf = wide(&answer.to_string());
+    let buf = wide(&response_text(&answer, MAX_RESPONSE_UNITS));
     // SAFETY: ownership of this buffer passes to Marshal.FreeCoTaskMem on return.
     unsafe {
         let dest = CoTaskMemAlloc(buf.len() * 2).cast::<u16>();
@@ -204,6 +224,24 @@ mod tests {
         assert_eq!(classify_com(1), ComInit::Owned); // S_FALSE, still balanced
         assert_eq!(classify_com(RPC_E_CHANGED_MODE), ComInit::ChangedMode);
         assert_eq!(classify_com(-2147467259), ComInit::Failed(-2147467259));
+    }
+    #[test]
+    fn oversized_responses_become_a_renderable_error() {
+        let small = json!({"error":"nope"});
+        assert_eq!(response_text(&small, 64), small.to_string());
+        // Exactly at the limit still crosses; one unit past it does not.
+        let exact = json!("12345678");
+        assert_eq!(response_text(&exact, 10), exact.to_string());
+        let over = json!("123456789");
+        let capped: Value = serde_json::from_str(&response_text(&over, 10)).unwrap();
+        assert_eq!(capped["error"], json!(RESPONSE_TOO_LARGE));
+        // The cap counts UTF-16 units, as the view's parser does: an
+        // astral character is two units, not one.
+        let astral = json!("\u{1F600}\u{1F600}\u{1F600}");
+        assert!(response_text(&astral, 7).contains("too large"));
+        assert_eq!(response_text(&astral, 8), astral.to_string());
+        // The replacement itself is far below the real cap.
+        assert!(json!({"error":RESPONSE_TOO_LARGE}).to_string().len() < MAX_RESPONSE_UNITS);
     }
     #[test]
     fn managed_failure_is_not_reported_as_success() {

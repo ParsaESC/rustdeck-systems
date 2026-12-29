@@ -16,10 +16,17 @@ public partial class View : Window {
  // caller's defaults below), never throw out of a render. Callers already
  // handle a response with only an "error" entry.
  static D BridgeError(string message){return new D{{"error",message}};}
+ // Response cap in UTF-16 code units, matching MAX_RESPONSE_UNITS in
+ // runtime.rs, which replaces an oversized response with this same
+ // bilingual error before it crosses. The length check below is the
+ // second line of defence so the parser never sees a document past
+ // its MaxJsonLength and fails with a raw exception message.
+ const int MaxResponseUnits=16777216;
+ const string ResponseTooLarge="The response was too large to display. The request itself may have completed; check the current state before repeating it. / پاسخ برای نمایش بیش از حد بزرگ بود. ممکن است خود درخواست انجام شده باشد؛ پیش از تکرار، وضعیت فعلی را بررسی کنید.";
  static D Call(object request){
   if(core==null)return BridgeError("Core is unavailable");
   string data;
-  try{data=new JavaScriptSerializer(){MaxJsonLength=16777216}.Serialize(request);}
+  try{data=new JavaScriptSerializer(){MaxJsonLength=MaxResponseUnits}.Serialize(request);}
   catch(Exception e){return BridgeError(e.Message);}
   IntPtr p;
   try{p=core(data,data.Length);}
@@ -28,7 +35,8 @@ public partial class View : Window {
   try{
    string json=Marshal.PtrToStringUni(p);
    if(String.IsNullOrEmpty(json))return BridgeError("Empty response from core");
-   var result=new JavaScriptSerializer(){MaxJsonLength=16777216}.Deserialize<D>(json);
+   if(json.Length>MaxResponseUnits)return BridgeError(ResponseTooLarge);
+   var result=new JavaScriptSerializer(){MaxJsonLength=MaxResponseUnits}.Deserialize<D>(json);
    return result??BridgeError("Invalid response from core");
   }catch(Exception e){return BridgeError(e.Message);}
   finally{Marshal.FreeCoTaskMem(p);}

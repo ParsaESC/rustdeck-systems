@@ -87,6 +87,14 @@ fn glass_params(request: &Value) -> Result<Option<[f32; 4]>, String> {
     }
 }
 
+/// Traffic counters cross the bridge as decimal strings, never JSON
+/// numbers: the view's JSON parser reads numbers through a double, so a
+/// u64 counter above 2^53 would lose its low bits before the view ever
+/// saw it. The view parses the strings back to an exact integer.
+fn counters_json(rx: u64, tx: u64) -> Value {
+    json!({"rx":rx.to_string(),"tx":tx.to_string()})
+}
+
 fn handle(request: Value) -> Result<Value, String> {
     let (action, val) = action_value(&request)?;
     match action {
@@ -95,7 +103,7 @@ fn handle(request: Value) -> Result<Value, String> {
                 return Err(INVALID_REQUEST.into());
             }
             let (rx, tx) = deck_windows::network::counters(val)?;
-            return Ok(json!({"rx":rx,"tx":tx}));
+            return Ok(counters_json(rx, tx));
         }
         "tokens" => {
             let tokens = parse_tokens(ui::TOKENS)?;
@@ -131,9 +139,19 @@ fn handle(request: Value) -> Result<Value, String> {
         })
     })
 }
+/// The documented uninstall contract (docs/addon.md, exercised by
+/// packaging/test-addon.ps1) is `--uninstall` as the sole argument: the
+/// host asks the add-on to exit so it can be removed. Anywhere else it
+/// is not an uninstall request — a CLI invocation mentioning it must
+/// fail as an unknown argument, and host theme/language arguments must
+/// still launch the GUI — never a silent exit that looks like success.
+fn is_uninstall(args: &[String]) -> bool {
+    args == ["--uninstall"]
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--uninstall") {
+    if is_uninstall(&args) {
         return;
     }
     if !args.is_empty()
@@ -220,6 +238,29 @@ mod tests {
             json!({"params": [1, "2", 3, 4]}),
         ] {
             assert!(glass_params(&bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn counters_cross_the_bridge_as_exact_strings() {
+        // 2^53 + 1 is the first integer a JSON number read through a
+        // double cannot represent; as a string it survives exactly.
+        let value = counters_json((1 << 53) + 1, u64::MAX);
+        assert_eq!(value["rx"], json!("9007199254740993"));
+        assert_eq!(value["tx"], json!("18446744073709551615"));
+        assert!(value["rx"].is_string() && value["tx"].is_string());
+    }
+    #[test]
+    fn uninstall_is_only_the_standalone_argument() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_uninstall(&args(&["--uninstall"])));
+        for other in [
+            args(&[]),
+            args(&["--uninstall", "extra"]),
+            args(&["controls", "--uninstall"]),
+            args(&["--theme", "system", "--uninstall"]),
+            args(&["--uninstall=true"]),
+        ] {
+            assert!(!is_uninstall(&other), "{other:?}");
         }
     }
     #[test]

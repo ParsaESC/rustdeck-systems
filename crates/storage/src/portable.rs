@@ -132,7 +132,7 @@ pub fn encode(profile: &Profile) -> Result<Vec<u8>, String> {
     let bytes = serde_json::to_vec_pretty(
         &json!({"schemaVersion":1,"name":profile.name,"settings":settings}),
     )
-    .map_err(|_| "Could not serialize profile.")?;
+    .map_err(|_| "3: Could not serialize profile.")?;
     if bytes.len() > LIMIT {
         return Err("2: Profile exceeds 256 KiB.".into());
     }
