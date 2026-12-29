@@ -25,7 +25,13 @@ fn with_slot<T, R>(
 }
 
 fn parse_tokens(text: &str) -> Result<Value, String> {
-    serde_json::from_str(text).map_err(|e| format!("Invalid design tokens: {e}"))
+    // Same schema validation `ui::tokens()` applies to the shipped tokens:
+    // malformed JSON or a schema-invalid document is an error the caller
+    // can render, never a panic or silently accepted tokens.
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("Invalid design tokens: {e}"))?;
+    ui::validate_tokens(&value).map_err(|e| format!("Invalid design tokens: {e}"))?;
+    Ok(value)
 }
 
 /// Bilingual (both languages: this boundary has no UI-language context
@@ -219,6 +225,8 @@ mod tests {
     #[test]
     fn invalid_tokens_are_an_error_not_a_panic() {
         assert!(parse_tokens("not json").is_err());
-        assert_eq!(parse_tokens(r#"{"a":1}"#), Ok(json!({"a": 1})));
+        // Valid JSON that violates the token schema is also an error.
+        assert!(parse_tokens(r#"{"a":1}"#).is_err());
+        assert!(parse_tokens(ui::TOKENS).is_ok());
     }
 }

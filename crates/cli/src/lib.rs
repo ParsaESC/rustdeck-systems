@@ -4,7 +4,7 @@
 use application::Engine;
 use clap::{Args, Parser, Subcommand};
 use deck_windows::{Output, WindowsProvider};
-use domain::{DraftChange, Profile, Setting, SettingsProvider};
+use domain::{DraftChange, Profile, Run, Setting, SettingsProvider};
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Write};
 
@@ -89,7 +89,74 @@ enum ProfileCommand {
     },
 }
 
-type Result<T> = std::result::Result<T, String>;
+/// Typed CLI failure: the exit code travels with the error instead of being
+/// re-derived from message text at print time. `data` carries the result
+/// payload when one exists despite the failure (for example a completed
+/// apply whose stdout write failed), so the JSON envelope can include it.
+#[derive(Debug)]
+struct CliError {
+    code: i32,
+    message: String,
+    data: Value,
+}
+
+impl CliError {
+    fn new(code: i32, message: String) -> Self {
+        Self {
+            code,
+            message,
+            data: Value::Null,
+        }
+    }
+
+    fn with_data(code: i32, message: String, data: Value) -> Self {
+        Self {
+            code,
+            message,
+            data,
+        }
+    }
+}
+
+/// Internal layers (domain, application, storage) prefix their messages
+/// with a trusted code: 2 usage, 3 unavailable, 4 conflict, 5 partial
+/// write. Parse that prefix once, here at the boundary.
+impl From<String> for CliError {
+    fn from(message: String) -> Self {
+        let code = message
+            .split_once(':')
+            .and_then(|(c, _)| c.parse::<i32>().ok())
+            .filter(|c| matches!(c, 1..=5))
+            .unwrap_or(1);
+        Self::new(code, message)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+/// A provider error is not trusted to claim a partial or uncertain outcome
+/// (code 5); that is decided from verified run states. Normalize a
+/// provider-supplied "5:" prefix to unavailable, mirroring the application
+/// layer, before it becomes a CliError.
+fn provider_error(error: String) -> CliError {
+    match error.strip_prefix("5:") {
+        Some(rest) => CliError::new(3, format!("3:{rest}")),
+        None => CliError::from(error),
+    }
+}
+
+type Result<T> = std::result::Result<T, CliError>;
+
+/// The one --json contract: every success and every error is a single
+/// envelope {"ok":bool,"code":int,"data":...,"error":null|string} on
+/// stdout, where `code` is the process exit code.
+fn envelope(code: i32, data: Value, error: Option<String>) -> Value {
+    json!({"ok": code == 0, "code": code, "data": data, "error": error})
+}
 
 fn warn_corrupt(engine: &Engine) {
     if let Ok((profiles, runs)) = engine.corrupt_rows()
@@ -101,28 +168,47 @@ fn warn_corrupt(engine: &Engine) {
     }
 }
 
+/// Input kind for a directly editable setting, or None when the domain
+/// does not support the id. Only supported kinds are advertised; an
+/// unknown direct entry is skipped instead of being offered as a boolean
+/// switch it would never validate as.
+fn input_for(id: &str) -> Option<Value> {
+    if id == "mouse.lines" {
+        Some(json!({"type":"integer_or_page","min":0,"max":u32::MAX-1}))
+    } else if let Some((min, max)) = domain::numeric_bounds(id) {
+        Some(json!({"type":"integer","min":min,"max":max}))
+    } else if domain::is_boolean(id) {
+        Some(json!({"type":"boolean"}))
+    } else {
+        None
+    }
+}
+
 fn control_catalog(fa: bool) -> Vec<Value> {
-    catalog::entries().iter().filter(|e|e.kind=="direct").map(|e|{
-        let input=if e.id=="mouse.lines" {
-            json!({"type":"integer_or_page","min":0,"max":u32::MAX-1})
-        }else if let Some((min,max))=domain::numeric_bounds(e.id){
-            json!({"type":"integer","min":min,"max":max})
-        }else{json!({"type":"boolean"})};
-        json!({"id":e.id,"title":e.title(fa),"category":e.category,"input":input,"target":if e.id.starts_with("audio."){"output"}else{"user"}})
-    }).collect()
+    catalog::entries()
+        .iter()
+        .filter(|e| e.kind == "direct")
+        .filter_map(|e| {
+            let input = input_for(e.id)?;
+            Some(
+                json!({"id":e.id,"title":e.title(fa),"category":e.category,"input":input,
+                "target":if e.id.starts_with("audio."){"output"}else{"user"}}),
+            )
+        })
+        .collect()
 }
 
 fn setting_value(id: &str, text: &str) -> Result<Value> {
     let value = match (id, text) {
         ("mouse.lines", "page") => json!({"mode":"page"}),
         ("mouse.lines", num) => {
-            json!({"mode":"lines","count":num.parse::<u32>().map_err(|_|"2: Enter a nonnegative line count or page.")?})
+            json!({"mode":"lines","count":num.parse::<u32>().map_err(|_|CliError::from("2: Enter a nonnegative line count or page."))?})
         }
         (_, "true" | "on") => json!(true),
         (_, "false" | "off") => json!(false),
         (_, num) => json!(
             num.parse::<u32>()
-                .map_err(|_| "2: Enter a whole number or true/false.")?
+                .map_err(|_| CliError::from("2: Enter a whole number or true/false."))?
         ),
     };
     domain::validate(id, &value)?;
@@ -169,9 +255,14 @@ fn resolve(settings: &mut [Setting], outputs: &[Output], mappings: &[String]) ->
     for s in settings.iter_mut().filter(|s| s.id.starts_with("audio.")) {
         let reference = s.target.as_str();
         let wanted = if domain::is_portable(reference) {
-            mapped = true;
+            // Only an explicit --map counts as mapped (and needs output
+            // confirmation). A bare output:1 resolves to the current
+            // default output, which the review already shows.
+            if ids.contains_key(reference) {
+                mapped = true;
+            }
             if reference != "output:1" && !ids.contains_key(reference) {
-                return Err(format!("4: Map {reference} with --map before applying."));
+                return Err(format!("4: Map {reference} with --map before applying.").into());
             }
             ids.get(reference).copied()
         } else {
@@ -195,7 +286,7 @@ fn drafts(provider: &mut dyn SettingsProvider, settings: Vec<Setting>) -> Result
     let mut changes = Vec::new();
     for Setting { id, target, value } in settings {
         domain::validate(&id, &value)?;
-        let before = provider.read(&id, &target)?;
+        let before = provider.read(&id, &target).map_err(provider_error)?;
         before.check(&id, &target)?;
         let change = DraftChange { before, value };
         if !change.is_noop() {
@@ -237,21 +328,19 @@ impl Review<'_> {
 }
 fn confirm(prompt: &str, preview: &Value) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Err(format!(
-            "4: Confirmation required in an interactive console. {prompt}"
-        ));
+        return Err(format!("4: Confirmation required in an interactive console. {prompt}").into());
     }
     let mut stderr = io::stderr().lock();
     writeln!(
         stderr,
         "{preview:#}\n{prompt}\nType YES to continue or press Enter to cancel."
     )
-    .map_err(|e| e.to_string())?;
-    stderr.flush().map_err(|e| e.to_string())?;
+    .map_err(|e| CliError::from(e.to_string()))?;
+    stderr.flush().map_err(|e| CliError::from(e.to_string()))?;
     let mut answer = String::new();
     io::stdin()
         .read_line(&mut answer)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CliError::from(e.to_string()))?;
     if answer.trim() == "YES" {
         Ok(())
     } else {
@@ -259,14 +348,71 @@ fn confirm(prompt: &str, preview: &Value) -> Result<()> {
     }
 }
 
-fn show(json_output: bool, data: Value) -> Result<()> {
-    let mut stream = io::stdout().lock();
-    if json_output {
-        writeln!(stream, "{data}")
+/// Write one result: the JSON envelope under --json, otherwise the same
+/// data pretty-printed for a human, as before.
+fn write_output<W: Write>(
+    stream: &mut W,
+    as_json: bool,
+    code: i32,
+    data: &Value,
+    error: Option<&str>,
+) -> io::Result<()> {
+    if as_json {
+        writeln!(
+            stream,
+            "{}",
+            envelope(code, data.clone(), error.map(str::to_owned))
+        )
     } else {
         writeln!(stream, "{data:#}")
     }
-    .map_err(|e| e.to_string())
+}
+
+fn show(as_json: bool, data: Value) -> Result<()> {
+    show_with_code(as_json, 0, data, None)
+}
+
+fn show_with_code(as_json: bool, code: i32, data: Value, error: Option<String>) -> Result<()> {
+    let mut stream = io::stdout().lock();
+    write_output(&mut stream, as_json, code, &data, error.as_deref())
+        .map_err(|e| CliError::from(e.to_string()))
+}
+
+/// Show a result whose side effect already happened (a recorded apply, an
+/// accepted Windows Settings launch). If stdout fails now, the caller must
+/// not mistake it for "nothing happened" and retry: exit code 6, a message
+/// stating the side effect succeeded but output failed, and the result
+/// data attached for the JSON envelope.
+fn show_after_side_effect(
+    as_json: bool,
+    code: i32,
+    data: Value,
+    error: Option<String>,
+    done: &str,
+) -> Result<()> {
+    let mut stream = io::stdout().lock();
+    show_after_side_effect_to(&mut stream, as_json, code, data, error, done)
+}
+
+fn show_after_side_effect_to<W: Write>(
+    stream: &mut W,
+    as_json: bool,
+    code: i32,
+    data: Value,
+    error: Option<String>,
+    done: &str,
+) -> Result<()> {
+    let written = write_output(stream, as_json, code, &data, error.as_deref());
+    written.map_err(|e| {
+        CliError::with_data(
+            6,
+            format!(
+                "6: {done}, but writing the result to stdout failed: {e}. \
+                 The side effect already happened; do not retry blindly."
+            ),
+            data,
+        )
+    })
 }
 
 fn execute(
@@ -281,18 +427,30 @@ fn execute(
         .iter()
         .any(|c| c.before.id.starts_with("audio."))
     {
-        p.outputs()?
+        p.outputs().map_err(provider_error)?
     } else {
         Vec::new()
     };
     let retention = engine.retention()?;
     let preview = review.preview(retention, &outputs);
     if !mode.apply || review.changes.is_empty() {
-        show(
-            as_json,
-            json!({"dryRun":!mode.apply,"applied":false,"review":preview}),
-        )?;
-        return Ok(skipped_exit_code(&review.skipped));
+        let code = skipped_exit_code(&review.skipped);
+        let error = (code != 0).then(|| {
+            format!(
+                "4: {} requested item(s) were skipped; see the skipped list.",
+                review.skipped.len()
+            )
+        });
+        let data = review_data(
+            !mode.apply,
+            false,
+            preview,
+            None,
+            &review.skipped,
+            review.changes.len(),
+        );
+        show_with_code(as_json, code, data, error)?;
+        return Ok(code);
     }
     let mut warnings = Vec::new();
     if review.mapping {
@@ -315,38 +473,95 @@ fn execute(
         review.undo,
         !warnings.is_empty(),
     )?;
-    let code = applied_exit_code(
-        &run.status,
-        run.items.iter().find_map(|i| i.error.as_deref()),
+    let outcome = AppliedOutcome::of(&run);
+    let code = outcome.exit_code(&review.skipped);
+    let error = outcome.error_message(&review.skipped);
+    let data = review_data(
+        false,
+        true,
+        preview,
+        Some(json!(run)),
         &review.skipped,
+        review.changes.len(),
     );
-    show(as_json, json!({"run":run,"skipped":review.skipped}))?;
+    show_after_side_effect(
+        as_json,
+        code,
+        data,
+        error,
+        "The apply completed and its run was recorded",
+    )?;
     Ok(code)
 }
 
-/// Exit codes: 0 only when nothing was skipped. A review that skipped items
-/// (for example a partial undo) is a conflict to resolve, code 4, whether or
-/// not other changes were reviewable. After applying, skipped items mean the
-/// requested work only partly happened, so a verified run still exits 5,
-/// like a partial or uncertain run. Other failures keep the code prefixed
-/// to their error (2 usage, 3 unavailable, 4 conflict, 5 partial write).
-fn skipped_exit_code(skipped: &[String]) -> i32 {
-    if skipped.is_empty() { 0 } else { 4 }
+/// One data shape for a review, whether it was a dry run or applied:
+/// {dryRun, applied, review, run, skipped, counts:{changes, skipped}}.
+/// `run` is null until an apply records one; `review` is present in both.
+fn review_data(
+    dry_run: bool,
+    applied: bool,
+    review: Value,
+    run: Option<Value>,
+    skipped: &[String],
+    changes: usize,
+) -> Value {
+    json!({"dryRun": dry_run, "applied": applied, "review": review,
+        "run": run, "skipped": skipped,
+        "counts": {"changes": changes, "skipped": skipped.len()}})
 }
 
-fn applied_exit_code(status: &str, error: Option<&str>, skipped: &[String]) -> i32 {
-    match status {
-        "verified" if skipped.is_empty() => 0,
-        "verified" | "partial" | "uncertain" => 5,
-        _ => error.map_or(1, error_code),
+/// Typed outcome of an applied run, read from the run's verified item
+/// states only. The exit code is derived from this enum plus the skipped
+/// list, never by parsing provider error text: a failed run whose item
+/// error happens to say "5: partial" still exits 3 (unavailable), not 5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppliedOutcome {
+    Verified,
+    Partial,
+    Uncertain,
+    Failed,
+}
+
+impl AppliedOutcome {
+    fn of(run: &Run) -> Self {
+        match run.status.as_str() {
+            "verified" => Self::Verified,
+            "partial" => Self::Partial,
+            "uncertain" => Self::Uncertain,
+            _ => Self::Failed,
+        }
+    }
+
+    /// Exit codes: verified with nothing skipped is 0. Skipped items mean
+    /// the requested work only partly happened, so a verified run with
+    /// skips exits 5, like a partial or uncertain run. A failed run (no
+    /// change verified) exits 3.
+    fn exit_code(self, skipped: &[String]) -> i32 {
+        match self {
+            Self::Verified if skipped.is_empty() => 0,
+            Self::Verified | Self::Partial | Self::Uncertain => 5,
+            Self::Failed => 3,
+        }
+    }
+
+    fn error_message(self, skipped: &[String]) -> Option<String> {
+        match self {
+            Self::Verified if skipped.is_empty() => None,
+            Self::Verified => Some(format!(
+                "5: Applied, but {} requested item(s) were skipped.",
+                skipped.len()
+            )),
+            Self::Partial => Some("5: Only part of the requested changes were verified.".into()),
+            Self::Uncertain => Some("5: The result of a change could not be verified.".into()),
+            Self::Failed => Some("3: No change was verified; the apply failed.".into()),
+        }
     }
 }
 
-fn error_code(err: &str) -> i32 {
-    err.split_once(':')
-        .and_then(|(c, _)| c.parse().ok())
-        .filter(|c| matches!(c, 1..=5))
-        .unwrap_or(1)
+/// A review that skipped items (for example a partial undo) is a conflict
+/// to resolve, code 4, whether or not other changes were reviewable.
+fn skipped_exit_code(skipped: &[String]) -> i32 {
+    if skipped.is_empty() { 0 } else { 4 }
 }
 
 const TEMPLATES: [(&str, &str); 3] = [
@@ -355,21 +570,54 @@ const TEMPLATES: [(&str, &str); 3] = [
     ("Daily work", "کار روزانه"),
 ];
 
+/// Settings in each built-in template, in TEMPLATES order. "Daily work"
+/// snapshots every directly editable catalog entry, so its count is the
+/// number of direct entries. Keep in sync with template() below.
+fn template_count(index: usize) -> usize {
+    match index {
+        0 => 3,
+        1 => 2,
+        _ => catalog::entries()
+            .iter()
+            .filter(|e| e.kind == "direct")
+            .count(),
+    }
+}
+
+/// Saved profiles plus the built-in templates not shadowed by a saved
+/// name, each with its setting count.
+fn profile_list(profiles: &[Profile], fa: bool) -> Value {
+    let mut names: Vec<_> = profiles
+        .iter()
+        .map(|p| json!({"name":p.name,"count":p.settings.len(),"template":false}))
+        .collect();
+    for (index, (en, fa_name)) in TEMPLATES.iter().enumerate() {
+        let name = if fa { fa_name } else { en };
+        if !profiles
+            .iter()
+            .any(|p| domain::normalize(&p.name) == domain::normalize(name))
+        {
+            names.push(json!({"name":name,"count":template_count(index),"template":true}));
+        }
+    }
+    Value::Array(names)
+}
+
 /// Snapshot every directly editable setting for the "Daily work" template.
 /// Settings that cannot be read are reported in the skipped list, in the
 /// same "id: reason" shape as undo, instead of being silently dropped, so
 /// the resulting profile is never silently incomplete.
 fn daily_work(
     provider: &mut dyn SettingsProvider,
-    devices: Result<Vec<Output>>,
+    devices: std::result::Result<Vec<Output>, String>,
 ) -> (Vec<Setting>, Vec<String>) {
     let mut rows = Vec::new();
     let mut skipped = Vec::new();
     for e in catalog::entries().iter().filter(|e| e.kind == "direct") {
         let resolved = match &devices {
             Err(err) if e.id.starts_with("audio.") => Err(err.clone()),
-            Ok(devices) => target(e.id, None, devices),
-            Err(_) => target(e.id, None, &[]),
+            Ok(devices) => target(e.id, None, devices).map_err(|e| e.message),
+            Err(_) => target(e.id, None, &[]).map_err(|e| e.message),
         };
         match resolved.and_then(|t| provider.read(e.id, &t).map(|v| (t, v))) {
             Ok((target, value)) => rows.push(Setting {
@@ -462,7 +710,7 @@ fn dispatch(
                             "No matches."
                         }
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| CliError::from(e.to_string()))?;
                 }
                 for h in hits {
                     let e = h.entry;
@@ -477,36 +725,52 @@ fn dispatch(
                         e.requirement(fa),
                         h.value.map(|v| format!(" {v}%")).unwrap_or_default()
                     )
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| CliError::from(e.to_string()))?;
                 }
             }
         }
         Command::Open { route } => {
-            let entry = catalog::link_for_route(&route)
-                .ok_or("2: Unknown Windows page. Use a route returned by search.")?;
-            let suffix = entry.suffix.ok_or("2: Page has no Windows link.")?;
-            deck_windows::launch(suffix)?;
-            show(
+            let entry = catalog::link_for_route(&route).ok_or_else(|| {
+                CliError::from("2: Unknown Windows page. Use a route returned by search.")
+            })?;
+            let suffix = entry
+                .suffix
+                .ok_or_else(|| CliError::from("2: Page has no Windows link."))?;
+            deck_windows::launch(suffix).map_err(provider_error)?;
+            // The launch already happened; a stdout failure from here is
+            // code 6 with the result attached, not a plain output error.
+            show_after_side_effect(
                 as_json,
+                0,
                 json!({"requestAccepted":true,"route":route,"manualPath":entry.path(fa)}),
+                None,
+                "Windows Settings was asked to open the page",
             )?;
         }
-        Command::Outputs => show(as_json, list_outputs(&WindowsProvider::new()?.outputs()?))?,
+        Command::Outputs => show(
+            as_json,
+            list_outputs(
+                &WindowsProvider::new()
+                    .map_err(provider_error)?
+                    .outputs()
+                    .map_err(provider_error)?,
+            ),
+        )?,
         Command::Get { id, output } => {
-            let entry = catalog::find(&id).ok_or("2: Unknown setting.")?;
-            let mut p = WindowsProvider::new()?;
+            let entry = catalog::find(&id).ok_or_else(|| CliError::from("2: Unknown setting."))?;
+            let mut p = WindowsProvider::new().map_err(provider_error)?;
             if entry.kind == "info" && output.is_none() {
                 let key = id.trim_start_matches("info.");
-                let value = p.info_one(key, fa)?;
+                let value = p.info_one(key, fa).map_err(provider_error)?;
                 show(as_json, json!({"id":id,"value":value}))?;
             } else if entry.kind == "direct" {
                 let devices = if id.starts_with("audio.") {
-                    p.outputs()?
+                    p.outputs().map_err(provider_error)?
                 } else {
                     Vec::new()
                 };
                 let target = target(&id, output.as_deref(), &devices)?;
-                let v = p.read(&id, &target)?;
+                let v = p.read(&id, &target).map_err(provider_error)?;
                 show(as_json, json!(v))?;
             } else {
                 return Err("2: Select a readable setting.".into());
@@ -523,20 +787,7 @@ fn dispatch(
             let engine = Engine::open()?;
             warn_corrupt(&engine);
             let profiles = engine.profiles()?;
-            let mut names: Vec<_> = profiles
-                .iter()
-                .map(|p| json!({"name":p.name,"count":p.settings.len(),"template":false}))
-                .collect();
-            for (en, fa_name) in TEMPLATES {
-                let name = if fa { fa_name } else { en };
-                if !profiles
-                    .iter()
-                    .any(|p| domain::normalize(&p.name) == domain::normalize(name))
-                {
-                    names.push(json!({"name":name,"template":true}));
-                }
-            }
-            show(as_json, Value::Array(names))?;
+            show(as_json, profile_list(&profiles, fa))?;
         }
         Command::Set {
             id,
@@ -545,9 +796,9 @@ fn dispatch(
             mode,
         } => {
             let value = setting_value(&id, &value)?;
-            let mut p = WindowsProvider::new()?;
+            let mut p = WindowsProvider::new().map_err(provider_error)?;
             let devices = if id.starts_with("audio.") {
-                p.outputs()?
+                p.outputs().map_err(provider_error)?
             } else {
                 Vec::new()
             };
@@ -569,7 +820,7 @@ fn dispatch(
                     mode,
                 },
         } => {
-            let mut p = WindowsProvider::new()?;
+            let mut p = WindowsProvider::new().map_err(provider_error)?;
             let mut engine = Engine::open()?;
             let (mut profile, skipped) = match engine
                 .profiles()?
@@ -580,7 +831,7 @@ fn dispatch(
                 None => template(&name, &mut p)?,
             };
             let devices = if profile.settings.iter().any(|s| s.id.starts_with("audio.")) {
-                p.outputs()?
+                p.outputs().map_err(provider_error)?
             } else {
                 Vec::new()
             };
@@ -603,7 +854,7 @@ fn dispatch(
             return execute(&mut engine, &mut p, review, mode, as_json);
         }
         Command::Undo { run_id, mode } => {
-            let mut p = WindowsProvider::new()?;
+            let mut p = WindowsProvider::new().map_err(provider_error)?;
             let mut engine = Engine::open()?;
             let (changes, skipped) = engine.undo_plan(&mut p, &run_id)?;
             let mut review = Review::new(changes);
@@ -615,10 +866,53 @@ fn dispatch(
     Ok(0)
 }
 
+/// Whether argv asks for JSON output, detected before parsing so a parse
+/// error can still honor the envelope contract. Scanning stops at the
+/// "--" separator: a "--json" after it is a positional value, not a flag.
+fn argv_requests_json(args: &[String]) -> bool {
+    for arg in args.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" || arg.starts_with("--json=") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Envelope for a clap parse error when --json was requested, or None when
+/// clap's own text should be printed instead: no --json in argv, or an
+/// explicit --help/--version, which keep the human clap output.
+fn parse_error_envelope(args: &[String], error: &clap::Error) -> Option<Value> {
+    use clap::error::ErrorKind;
+    if !argv_requests_json(args)
+        || matches!(
+            error.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+        )
+    {
+        return None;
+    }
+    Some(envelope(
+        2,
+        Value::Null,
+        Some(error.to_string().trim_end().to_owned()),
+    ))
+}
+
 pub fn run() -> i32 {
-    let opts = match Options::try_parse() {
+    let args: Vec<String> = std::env::args().collect();
+    let opts = match Options::try_parse_from(&args) {
         Ok(opts) => opts,
         Err(e) => {
+            if let Some(envelope) = parse_error_envelope(&args, &e) {
+                let mut stream = io::stdout().lock();
+                if writeln!(stream, "{envelope}").is_err() {
+                    let _ = writeln!(io::stderr(), "{e}");
+                }
+                return 2;
+            }
             let code = e.exit_code();
             let _ = e.print();
             return code;
@@ -628,11 +922,18 @@ pub fn run() -> i32 {
     match dispatch(opts) {
         Ok(code) => code,
         Err(err) => {
-            let code = error_code(&err);
+            let code = err.code;
             if as_json {
-                let _ = show(true, json!({"code":code,"error":err}));
+                // One envelope on stdout, carrying any result data the
+                // error holds (code 6 after a side effect). If even that
+                // write fails, the message still reaches stderr.
+                let envelope = envelope(code, err.data, Some(err.message.clone()));
+                let mut stream = io::stdout().lock();
+                if writeln!(stream, "{envelope}").is_err() {
+                    let _ = writeln!(io::stderr(), "{}", err.message);
+                }
             } else {
-                let _ = writeln!(io::stderr(), "{err}");
+                let _ = writeln!(io::stderr(), "{}", err.message);
             }
             code
         }
@@ -712,8 +1013,11 @@ mod tests {
         ] {
             assert!(setting_value(id, value).is_err())
         }
-        assert_eq!(error_code("4: Confirm"), 4);
-        assert_eq!(error_code("Failed"), 1);
+        assert_eq!(CliError::from("4: Confirm").code, 4);
+        assert_eq!(CliError::from("Failed").code, 1);
+        // A provider cannot fake a partial outcome with a "5:" prefix.
+        assert_eq!(provider_error("5: partial".into()).code, 3);
+        assert_eq!(provider_error("4: Changed.".into()).code, 4);
     }
     #[test]
     fn profile_outputs_never_switch_on_disconnect() {
@@ -736,9 +1040,41 @@ mod tests {
         }];
         assert!(resolve(&mut settings, &outputs, &["output:1=A".into()]).unwrap());
         assert_eq!(settings[0].target, "A");
+        // A bare output:1 with no explicit --map resolves to the current
+        // default output and does not count as mapped.
+        let mut unmapped = [Setting {
+            id: "audio.volume".into(),
+            target: "output:1".into(),
+            value: json!(32),
+        }];
+        assert!(!resolve(&mut unmapped, &outputs, &[]).unwrap());
+        assert_eq!(unmapped[0].target, "B");
         assert!(resolve(&mut settings, &outputs[1..], &[]).is_err());
         assert_eq!(target("audio.volume", None, &outputs).unwrap(), "B");
         assert!(target("audio.volume", None, &[]).is_err());
+    }
+    fn run_with(status: &str, error: Option<&str>) -> Run {
+        Run {
+            id: "run-1".into(),
+            time: 0,
+            source: "cli".into(),
+            profile: None,
+            undo_of: None,
+            items: vec![domain::RunItem {
+                before: domain::ObservedValue {
+                    id: "mouse.speed".into(),
+                    target: "user".into(),
+                    value: json!(10),
+                    raw: json!(10),
+                    time: 0,
+                },
+                requested: json!(7),
+                verified: None,
+                status: "failed".into(),
+                error: error.map(str::to_owned),
+            }],
+            status: status.into(),
+        }
     }
     #[test]
     fn partial_undo_exits_nonzero() {
@@ -748,18 +1084,27 @@ mod tests {
         assert_eq!(skipped_exit_code(&[]), 0);
         assert_eq!(skipped_exit_code(&skipped), 4);
         // Apply: a verified run that skipped requested items is partial.
-        assert_eq!(applied_exit_code("verified", None, &[]), 0);
-        assert_eq!(applied_exit_code("verified", None, &skipped), 5);
-        assert_eq!(applied_exit_code("partial", None, &[]), 5);
-        assert_eq!(applied_exit_code("uncertain", None, &skipped), 5);
-        assert_eq!(applied_exit_code("failed", Some("3: Gone."), &skipped), 3);
-        assert_eq!(applied_exit_code("failed", None, &skipped), 1);
+        let outcome = |status: &str| AppliedOutcome::of(&run_with(status, None));
+        assert_eq!(outcome("verified").exit_code(&[]), 0);
+        assert_eq!(outcome("verified").exit_code(&skipped), 5);
+        assert_eq!(outcome("partial").exit_code(&[]), 5);
+        assert_eq!(outcome("uncertain").exit_code(&skipped), 5);
+        assert_eq!(outcome("failed").exit_code(&skipped), 3);
+        // Provider error text is never parsed for the exit code: a failed
+        // run whose item error claims "5: partial" exits 3, not 5.
+        let fake = run_with("failed", Some("5: partial"));
+        assert_eq!(AppliedOutcome::of(&fake).exit_code(&[]), 3);
+        assert_eq!(AppliedOutcome::of(&fake).exit_code(&skipped), 3);
     }
     struct FakeProvider {
         unreadable: &'static str,
     }
     impl SettingsProvider for FakeProvider {
-        fn read(&mut self, id: &str, target: &str) -> Result<domain::ObservedValue> {
+        fn read(
+            &mut self,
+            id: &str,
+            target: &str,
+        ) -> std::result::Result<domain::ObservedValue, String> {
             if id == self.unreadable {
                 return Err("3: Cannot read this setting.".into());
             }
@@ -771,7 +1116,12 @@ mod tests {
                 time: 0,
             })
         }
-        fn write(&mut self, _id: &str, _target: &str, _value: &Value) -> Result<()> {
+        fn write(
+            &mut self,
+            _id: &str,
+            _target: &str,
+            _value: &Value,
+        ) -> std::result::Result<(), String> {
             Err("3: Read-only test provider.".into())
         }
     }
@@ -830,7 +1180,214 @@ mod tests {
             "profile",
         ] {
             let cli = Options::try_parse_from(["rustdeck", "open", route]).unwrap();
-            assert_eq!(error_code(&dispatch(cli).unwrap_err()), 2)
+            assert_eq!(dispatch(cli).unwrap_err().code, 2)
         }
+    }
+    #[test]
+    fn json_envelope_shape_is_consistent() {
+        let success = envelope(0, json!({"a": 1}), None);
+        assert_eq!(
+            success,
+            json!({"ok": true, "code": 0, "data": {"a": 1}, "error": null})
+        );
+        let failure = envelope(4, Value::Null, Some("4: Conflict.".into()));
+        assert_eq!(
+            failure,
+            json!({"ok": false, "code": 4, "data": null, "error": "4: Conflict."})
+        );
+        // Exactly these four keys, in success and error alike.
+        for value in [&success, &failure] {
+            let keys: Vec<_> = value.as_object().unwrap().keys().collect();
+            assert_eq!(keys.len(), 4);
+            for key in ["ok", "code", "data", "error"] {
+                assert!(value.get(key).is_some(), "{key}");
+            }
+        }
+        // write_output emits one envelope line under --json and the bare
+        // pretty data otherwise.
+        let mut buffer = Vec::new();
+        write_output(&mut buffer, true, 0, &json!([1, 2]), None).unwrap();
+        let parsed: Value = serde_json::from_slice(&buffer).unwrap();
+        assert_eq!(parsed, envelope(0, json!([1, 2]), None));
+        let mut buffer = Vec::new();
+        write_output(&mut buffer, false, 0, &json!({"a": 1}), None).unwrap();
+        assert_eq!(String::from_utf8(buffer).unwrap(), "{\n  \"a\": 1\n}\n");
+    }
+    #[test]
+    fn dry_and_applied_share_one_data_shape() {
+        let review = json!({"changes": [], "skipped": []});
+        let skipped = vec!["mouse.speed: Changed later.".to_owned()];
+        let dry = review_data(true, false, review.clone(), None, &skipped, 2);
+        let applied = review_data(
+            false,
+            true,
+            review,
+            Some(json!({"id": "run-1", "status": "verified"})),
+            &skipped,
+            2,
+        );
+        let keys = |v: &Value| {
+            let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&dry), keys(&applied));
+        assert_eq!(dry["dryRun"], true);
+        assert_eq!(dry["applied"], false);
+        assert!(dry["run"].is_null());
+        assert!(dry["review"].is_object());
+        assert_eq!(applied["dryRun"], false);
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["run"]["id"], "run-1");
+        assert!(applied["review"].is_object());
+        for data in [&dry, &applied] {
+            assert_eq!(data["skipped"], json!(skipped));
+            assert_eq!(data["counts"], json!({"changes": 2, "skipped": 1}));
+        }
+    }
+    #[test]
+    fn profile_list_templates_include_counts() {
+        let direct = catalog::entries()
+            .iter()
+            .filter(|e| e.kind == "direct")
+            .count();
+        for fa in [false, true] {
+            let list = profile_list(&[], fa);
+            let rows = list.as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|r| r["template"] == true));
+            let counts: Vec<_> = rows.iter().map(|r| r["count"].as_u64().unwrap()).collect();
+            assert_eq!(counts, [3, 2, direct as u64]);
+        }
+        let english = profile_list(&[], false);
+        let names: Vec<_> = english
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Presentation", "Silent study", "Daily work"]);
+        // A saved profile shadows its template and keeps its own count.
+        let saved = [Profile {
+            name: "Presentation".into(),
+            settings: vec![Setting {
+                id: "mouse.speed".into(),
+                target: "user".into(),
+                value: json!(7),
+            }],
+        }];
+        let list = profile_list(&saved, false);
+        let rows = list.as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["name"], "Presentation");
+        assert_eq!(rows[0]["count"], 1);
+        assert_eq!(rows[0]["template"], false);
+        assert_eq!(
+            rows.iter().filter(|r| r["name"] == "Presentation").count(),
+            1
+        );
+    }
+    #[test]
+    fn parse_errors_honor_json_but_help_and_version_stay_text() {
+        let argv = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(argv_requests_json(&argv(&["rustdeck", "--json", "bogus"])));
+        assert!(argv_requests_json(&argv(&[
+            "rustdeck",
+            "set",
+            "mouse.speed",
+            "7",
+            "--json"
+        ])));
+        assert!(!argv_requests_json(&argv(&["rustdeck", "controls"])));
+        // After "--" the token is a positional value, not the flag.
+        assert!(!argv_requests_json(&argv(&[
+            "rustdeck", "search", "--", "--json"
+        ])));
+
+        let args = argv(&["rustdeck", "--json", "bogus"]);
+        let error = Options::try_parse_from(&args).unwrap_err();
+        let envelope = parse_error_envelope(&args, &error).unwrap();
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["code"], 2);
+        assert!(envelope["data"].is_null());
+        assert!(envelope["error"].as_str().unwrap().contains("bogus"));
+
+        // Without --json the clap text is printed instead.
+        let args = argv(&["rustdeck", "bogus"]);
+        let error = Options::try_parse_from(&args).unwrap_err();
+        assert!(parse_error_envelope(&args, &error).is_none());
+
+        // --help/--version keep clap text even when --json is present.
+        for flag in ["--help", "--version"] {
+            let args = argv(&["rustdeck", "--json", flag]);
+            let error = Options::try_parse_from(&args).unwrap_err();
+            assert!(parse_error_envelope(&args, &error).is_none(), "{flag}");
+        }
+    }
+    #[test]
+    fn only_supported_control_kinds_are_advertised() {
+        assert!(input_for("unknown.id").is_none());
+        assert!(input_for("info.display").is_none());
+        assert_eq!(input_for("audio.mute").unwrap()["type"], "boolean");
+        assert_eq!(input_for("mouse.speed").unwrap()["type"], "integer");
+        assert_eq!(input_for("mouse.lines").unwrap()["type"], "integer_or_page");
+    }
+    struct BrokenWriter;
+    impl Write for BrokenWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn stdout_failure_after_side_effect_is_code_6_with_data() {
+        let data = review_data(
+            false,
+            true,
+            json!({"changes": []}),
+            Some(json!({"id": "run-1", "status": "verified"})),
+            &[],
+            1,
+        );
+        let error = show_after_side_effect_to(
+            &mut BrokenWriter,
+            true,
+            0,
+            data.clone(),
+            None,
+            "The apply completed and its run was recorded",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, 6);
+        assert!(error.message.contains("stdout failed"), "{}", error.message);
+        assert!(
+            error.message.contains("side effect already happened"),
+            "{}",
+            error.message
+        );
+        // The envelope data still contains the recorded run.
+        assert_eq!(error.data, data);
+        assert_eq!(error.data["run"]["id"], "run-1");
+        // Same construction for an accepted Open launch result.
+        let open = json!({"requestAccepted": true, "route": "devices/mouse"});
+        let error = show_after_side_effect_to(
+            &mut BrokenWriter,
+            false,
+            0,
+            open.clone(),
+            None,
+            "Windows Settings was asked to open the page",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, 6);
+        assert_eq!(error.data, open);
+        // A working writer is unaffected.
+        let mut buffer = Vec::new();
+        show_after_side_effect_to(&mut buffer, true, 0, data, None, "Done.").unwrap();
+        let parsed: Value = serde_json::from_slice(&buffer).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["run"]["id"], "run-1");
     }
 }

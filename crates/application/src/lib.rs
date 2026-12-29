@@ -30,11 +30,15 @@ pub fn data_dir() -> Result<PathBuf, String> {
     Ok(base.join("ControlSurface").join("v1"))
 }
 
+/// Normalize a provider error to the shared code prefixes. A provider may
+/// report usage (2), unavailable (3) or conflict (4), but never partial or
+/// uncertain (5): that outcome is decided here from verified item states,
+/// so a provider-supplied "5:" prefix is rewritten to unavailable instead
+/// of being trusted to fake a partial write.
 fn provider_error(error: String) -> String {
-    if ["2:", "3:", "4:", "5:"]
-        .iter()
-        .any(|p| error.starts_with(p))
-    {
+    if let Some(rest) = error.strip_prefix("5:") {
+        format!("3:{rest}")
+    } else if ["2:", "3:", "4:"].iter().any(|p| error.starts_with(p)) {
         error
     } else {
         format!("3: {error}")
@@ -418,7 +422,12 @@ impl Engine {
                 item.status = "failed".into();
                 item.error = Some(e);
             } else {
-                let write = p.write(&b.id, &b.target, &item.requested);
+                // Route the write error through provider_error too: a raw
+                // "5:" prefix must not turn an unchanged readback into an
+                // uncertain (partial-looking) outcome below.
+                let write = p
+                    .write(&b.id, &b.target, &item.requested)
+                    .map_err(provider_error);
                 let readback = read(p, &b.id, &b.target);
                 match (write, readback) {
                     (Ok(()), Ok(now)) if p.verified(&now, &item.requested) => {
@@ -463,3 +472,24 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod provider_error_tests {
+    use super::provider_error;
+
+    #[test]
+    fn provider_cannot_fake_partial_or_uncertain() {
+        // A provider-supplied "5:" is normalized to unavailable; the
+        // partial/uncertain outcome comes only from verified item states.
+        assert_eq!(provider_error("5: partial".into()), "3: partial");
+        assert_eq!(
+            provider_error("5: Could not verify write".into()),
+            "3: Could not verify write"
+        );
+        // The internal provider's 2/3/4 semantics pass through unchanged.
+        assert_eq!(provider_error("2: Bad value.".into()), "2: Bad value.");
+        assert_eq!(provider_error("3: Gone.".into()), "3: Gone.");
+        assert_eq!(provider_error("4: Changed.".into()), "4: Changed.");
+        assert_eq!(provider_error("Denied".into()), "3: Denied");
+    }
+}

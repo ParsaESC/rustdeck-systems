@@ -64,6 +64,8 @@ Use PowerShell from the extracted portable folder. The console and GUI share val
 
 Write commands require an explicit `--apply`. Review the dry run first. Some audio changes also require interactive confirmation.
 
+With `--json`, every command prints one envelope on stdout: `{"ok":bool,"code":int,"data":...,"error":null|string}`, where `code` is the exit code and `ok` means `code` is 0; parse errors use the same envelope (help and version stay plain text). Dry runs and applied runs share one `data` shape with `dryRun`, `applied`, `review`, `run`, `skipped` and `counts`. Exit codes: 0 success, 2 usage, 3 unavailable, 4 conflict or skipped review items, 5 partial/uncertain write or applied-with-skipped, 6 the side effect happened but writing the result to stdout failed (do not retry blindly).
+
 ### Data and removal
 
 Local data lives under `%LOCALAPPDATA%\ControlSurface\v1`. Back up this directory with RustDeck closed. History is needed for undo. To remove the portable build, close the app and delete its extracted folder. Removing the program leaves settings, history, exports and intentional Windows changes in place. Review undo before clearing history. Use Preferences for deliberate local data removal.

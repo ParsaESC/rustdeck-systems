@@ -48,6 +48,12 @@ impl Entry {
 
 include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 
+/// The build-time validation in `build.rs`, included here so its invalid
+/// fixture tests run under `cargo test -p catalog`.
+#[cfg(test)]
+#[path = "../validate.rs"]
+mod validate;
+
 pub fn entries() -> &'static [Entry] {
     ENTRIES
 }

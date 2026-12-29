@@ -134,12 +134,13 @@ fn snapshot(v: Value) -> Result<Value, String> {
         .as_str()
         .map(str::trim)
         .filter(|s| {
-            s.len() <= 256
+            !s.is_empty()
+                && s.len() <= 256
                 && !s
                     .chars()
                     .any(|c| c.is_control() || matches!(c, '/' | '\\' | '#' | ':' | ','))
         })
-        .ok_or("Expected a font family name.")?;
+        .ok_or("Expected a font family name. / نام یک خانوادهٔ قلم انتظار می‌رود.")?;
     let percent = v["text_percent"]
         .as_u64()
         .filter(|n| (75..=125).contains(n))
@@ -169,6 +170,27 @@ fn snapshot(v: Value) -> Result<Value, String> {
     if !accent.eq_ignore_ascii_case(color(&colors["accent"])?) {
         return Err("Inconsistent appearance accent.".into());
     }
+    // Semantic check: syntactically valid colors can still render text
+    // invisible. Require at least 3.0:1 WCAG contrast for the main text on
+    // every surface it sits on, and for text drawn on the accent color.
+    // Alpha-last colors are composited over their background; see
+    // `crate::contrast_ratio` for the exact choice.
+    let text = color(&colors["text"])?;
+    for background in ["window", "content", "card", "sidebar"] {
+        if crate::contrast_ratio(text, color(&colors[background])?).is_none_or(|r| r < 3.0) {
+            return Err(format!(
+                "Appearance text contrast against {background} is below 3.0. / \
+                 کنتراست متن ظاهر در برابر پس‌زمینه‌اش کمتر از ۳٫۰ است."
+            ));
+        }
+    }
+    if crate::contrast_ratio(color(&colors["accent_text"])?, accent).is_none_or(|r| r < 3.0) {
+        return Err(
+            "Appearance accent text contrast against the accent color is below 3.0. / \
+             کنتراست متن روی رنگ تأکید کمتر از ۳٫۰ است."
+                .into(),
+        );
+    }
     Ok(json!({
         "version":1,"theme":theme,"theme_setting":setting,"language":language,"accent":accent,
         "font":font,"text_percent":percent,"material":material,"glass":glass,"colors":colors
@@ -178,9 +200,27 @@ fn snapshot(v: Value) -> Result<Value, String> {
 /// Reopen by name after replacement. A failed parse must leave the caller's last
 /// valid snapshot intact. Unknown v1 extensions are dropped from the returned object.
 pub fn load(path: &Path) -> Result<Value, String> {
-    let file = File::open(path).map_err(|_| "Appearance file unavailable.")?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
+    // Stat before opening: opening a FIFO (or another non-regular file)
+    // can block indefinitely, so reject it from metadata alone. The size
+    // cap is also enforced here, before any bytes are read.
+    let metadata = std::fs::metadata(path).map_err(|_| "Appearance file unavailable.")?;
+    if !metadata.is_file() {
         return Err("Expected an appearance file.".into());
+    }
+    if metadata.len() > MAX_SNAPSHOT {
+        return Err("Appearance file is too large.".into());
+    }
+    let file = File::open(path).map_err(|_| "Appearance file unavailable.")?;
+    // Recheck on the opened handle in case the path was swapped between
+    // the stat and the open; the capped read below bounds the rest.
+    let metadata = file
+        .metadata()
+        .map_err(|_| "Appearance file unavailable.")?;
+    if !metadata.is_file() {
+        return Err("Expected an appearance file.".into());
+    }
+    if metadata.len() > MAX_SNAPSHOT {
+        return Err("Appearance file is too large.".into());
     }
     let mut bytes = Vec::new();
     file.take(MAX_SNAPSHOT + 1)
@@ -196,15 +236,16 @@ pub fn load(path: &Path) -> Result<Value, String> {
 mod tests {
     use super::*;
     fn sample() -> Value {
-        let mut v = json!({"version":1,"theme":"dark","theme_setting":"system","language":"fa-IR",
-            "accent":"#ABcdef","font":"Segoe UI Variable","text_percent":112,"material":"glass",
+        // Realistic dark palette (mirroring the dark design tokens) so the
+        // semantic contrast checks pass; hover keeps an alpha-last value.
+        json!({"version":1,"theme":"dark","theme_setting":"system","language":"fa-IR",
+            "accent":"#FF8850","font":"Segoe UI Variable","text_percent":112,"material":"glass",
             "glass":{"frost":0,"tint":100,"saturation":40,"refraction":80,"surface":50},
-            "colors":{"extension":"ignored"},"extension":42});
-        for name in COLORS {
-            v["colors"][name] = json!("#FFFF00AE")
-        }
-        v["colors"]["accent"] = json!("#ABCDEF");
-        v
+            "colors":{"window":"#161719","sidebar":"#1E2023","content":"#1E2023","card":"#242629",
+                "text":"#F5F6F7","text_secondary":"#B4BAC3","text_tertiary":"#A2A9B2",
+                "border":"#393C41","divider":"#393C41","accent":"#FF8850","accent_text":"#21160F",
+                "hover":"#303338AE","pressed":"#383C42","selection":"#34373C","danger":"#FF9793",
+                "extension":"ignored"},"extension":42})
     }
 
     #[test]
@@ -235,7 +276,7 @@ mod tests {
     #[test]
     fn preserves_alpha_last_and_handles_fallbacks() {
         let mut v = snapshot(sample()).unwrap();
-        assert_eq!(v["colors"]["window"], "#FFFF00AE");
+        assert_eq!(v["colors"]["hover"], "#303338AE");
         assert_eq!(v["language"], "fa");
         assert!(v.get("extension").is_none());
         assert!(v["colors"].get("extension").is_none());
@@ -260,5 +301,88 @@ mod tests {
             *v.pointer_mut(pointer).unwrap() = value;
             assert!(snapshot(v).is_err());
         }
+    }
+    #[test]
+    fn valid_realistic_sample_passes() {
+        assert!(snapshot(sample()).is_ok());
+    }
+    #[test]
+    fn empty_or_whitespace_font_is_rejected() {
+        for font in ["", "   ", "\t \n"] {
+            let mut v = sample();
+            v["font"] = json!(font);
+            let err = snapshot(v).unwrap_err();
+            // Semantic failures are reported bilingually.
+            assert!(err.contains("font"), "{err}");
+            assert!(err.contains("قلم"), "{err}");
+        }
+    }
+    #[test]
+    fn text_matching_a_background_is_rejected() {
+        for background in ["window", "content", "card", "sidebar"] {
+            let mut v = sample();
+            v["colors"]["text"] = v["colors"][background].clone();
+            let err = snapshot(v).unwrap_err();
+            assert!(err.contains("contrast"), "{background}: {err}");
+            assert!(err.contains("کنتراست"), "{background}: {err}");
+        }
+    }
+    #[test]
+    fn low_contrast_text_and_accent_text_are_rejected() {
+        // Close to the dark surfaces but not identical to any of them.
+        let mut v = sample();
+        v["colors"]["text"] = json!("#2A2D31");
+        assert!(snapshot(v).is_err());
+        // Fully transparent text composites to the background: ratio 1.0.
+        let mut v = sample();
+        v["colors"]["text"] = json!("#F5F6F700");
+        assert!(snapshot(v).is_err());
+        // Accent text matching, or nearly matching, the accent color.
+        for accent_text in ["#FF8850", "#F47840"] {
+            let mut v = sample();
+            v["colors"]["accent_text"] = json!(accent_text);
+            let err = snapshot(v).unwrap_err();
+            assert!(err.contains("accent"), "{err}");
+            assert!(err.contains("کنتراست"), "{err}");
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("rustdeck-ui-look-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    #[test]
+    fn load_rejects_oversized_file_and_directory() {
+        let dir = temp_dir("oversized");
+        let big = dir.join("look.json");
+        std::fs::write(&big, vec![b' '; (MAX_SNAPSHOT + 1) as usize]).unwrap();
+        let err = load(&big).unwrap_err();
+        assert!(err.contains("too large"), "{err}");
+        // A directory is not a regular file and is rejected from metadata.
+        let err = load(&dir).unwrap_err();
+        assert!(err.contains("appearance file"), "{err}");
+        // A valid snapshot file still loads.
+        let good = dir.join("good.json");
+        std::fs::write(&good, serde_json::to_vec(&sample()).unwrap()).unwrap();
+        assert_eq!(load(&good).unwrap()["theme"], "dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_fifo_without_opening_it() {
+        let dir = temp_dir("fifo");
+        let fifo = dir.join("look.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            // Stat-before-open: this returns instead of blocking on open.
+            let err = load(&fifo).unwrap_err();
+            assert!(err.contains("appearance file"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

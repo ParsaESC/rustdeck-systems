@@ -228,6 +228,40 @@ pub fn numeric_bounds(id: &str) -> Option<(u32, u32)> {
     })
 }
 
+/// Settings whose only valid values are booleans. This is the single list
+/// behind validation and every surface that advertises an input kind, so a
+/// setting is never offered as a switch unless it validates as one.
+pub fn is_boolean(id: &str) -> bool {
+    matches!(
+        id,
+        "audio.mute"
+            | "mouse.hideTyping"
+            | "mouse.locate"
+            | "keyboard.cues"
+            | "mouse.snap"
+            | "mouse.clickLock"
+            | "mouse.shadow"
+            | "keyboard.preference"
+            | "accessibility.animations"
+            | "accessibility.showSounds"
+            | "effects.comboAnimation"
+            | "effects.smoothLists"
+            | "effects.menuAnimation"
+            | "effects.menuFade"
+            | "effects.selectionFade"
+            | "effects.tooltipAnimation"
+            | "effects.tooltipFade"
+            | "effects.dropShadow"
+            | "system.beep"
+            | "display.smoothing"
+            | "system.arrange"
+            | "system.dock"
+            | "system.dragRestore"
+            | "system.snapSize"
+            | "system.dragContent"
+    )
+}
+
 /// Portable volumes are integral percentages. Floating point scalars are confined to undo.
 pub fn validate(id: &str, value: &Value) -> Result<(), String> {
     let good = match id {
@@ -246,31 +280,7 @@ pub fn validate(id: &str, value: &Value) -> Result<(), String> {
                     _ => false,
                 })
         }
-        "audio.mute"
-        | "mouse.hideTyping"
-        | "mouse.locate"
-        | "keyboard.cues"
-        | "mouse.snap"
-        | "mouse.clickLock"
-        | "mouse.shadow"
-        | "keyboard.preference"
-        | "accessibility.animations"
-        | "accessibility.showSounds"
-        | "effects.comboAnimation"
-        | "effects.smoothLists"
-        | "effects.menuAnimation"
-        | "effects.menuFade"
-        | "effects.selectionFade"
-        | "effects.tooltipAnimation"
-        | "effects.tooltipFade"
-        | "effects.dropShadow"
-        | "system.beep"
-        | "display.smoothing"
-        | "system.arrange"
-        | "system.dock"
-        | "system.dragRestore"
-        | "system.snapSize"
-        | "system.dragContent" => value.is_boolean(),
+        _ if is_boolean(id) => value.is_boolean(),
         _ => {
             let (lo, hi) = numeric_bounds(id).ok_or("2: Unknown setting.")?;
             value
@@ -472,8 +482,12 @@ mod tests {
             "mouse.hideTyping",
             "audio.mute",
         ] {
+            assert!(is_boolean(id), "{id}");
             assert!(validate(id, &json!(true)).is_ok());
             assert!(validate(id, &json!(0)).is_err());
+        }
+        for id in ["mouse.lines", "mouse.speed", "audio.volume", "unknown"] {
+            assert!(!is_boolean(id), "{id}");
         }
         for value in [
             json!({"mode":"lines","count":0}),
