@@ -28,6 +28,35 @@ keyboard.rate	direct	devices	devices/keyboard
 keyboard.cues	direct	devices	devices/keyboard			
 audio.volume	direct	audio	audio/output		output	
 audio.mute	direct	audio	audio/output		output	
+mouse.snap	direct	devices	devices/mouse			
+mouse.clickLock	direct	devices	devices/mouse			
+mouse.shadow	direct	devices	devices/mouse			
+mouse.hoverTime	direct	devices	devices/mouse			
+mouse.hoverWidth	direct	devices	devices/mouse			
+mouse.hoverHeight	direct	devices	devices/mouse			
+keyboard.preference	direct	devices	devices/keyboard			
+accessibility.animations	direct	accessibility	accessibility/visual			
+accessibility.showSounds	direct	accessibility	accessibility/visual			
+accessibility.focusWidth	direct	accessibility	accessibility/visual			
+accessibility.focusHeight	direct	accessibility	accessibility/visual			
+accessibility.messageDuration	direct	accessibility	accessibility/visual			
+effects.comboAnimation	direct	personalization	personalization/effects			
+effects.smoothLists	direct	personalization	personalization/effects			
+effects.menuAnimation	direct	personalization	personalization/effects			
+effects.menuFade	direct	personalization	personalization/effects			
+effects.selectionFade	direct	personalization	personalization/effects			
+effects.tooltipAnimation	direct	personalization	personalization/effects			
+effects.tooltipFade	direct	personalization	personalization/effects			
+effects.menuDelay	direct	personalization	personalization/effects			
+effects.dropShadow	direct	personalization	personalization/effects			
+system.beep	direct	system	system/sounds			
+display.smoothing	direct	display	display/text			
+accessibility.caretWidth	direct	accessibility	accessibility/visual			
+system.arrange	direct	system	system/multitasking			
+system.dock	direct	system	system/multitasking			
+system.dragRestore	direct	system	system/multitasking			
+system.snapSize	direct	system	system/multitasking			
+system.dragContent	direct	system	system/multitasking			
 info.build	info	system	system			
 info.memory	info	system	system			
 info.storage	info	system	system			

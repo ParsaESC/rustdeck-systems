@@ -28,6 +28,21 @@ fn choice(action: &str, label: &str, opts: Vec<String>, index: usize) -> Value {
 fn toggle(action: &str, label: &str, value: bool) -> Value {
     json!({"a":action,"type":"switch","label":label,"value":value})
 }
+fn direct_in(category: &str) -> impl Iterator<Item = &'static str> {
+    catalog::entries()
+        .iter()
+        .filter(move |e| e.kind == "direct" && e.category == category)
+        .map(|e| e.id)
+}
+fn direct_categories() -> Vec<&'static str> {
+    let mut sections = Vec::new();
+    for e in catalog::entries().iter().filter(|e| e.kind == "direct") {
+        if !sections.contains(&e.category) {
+            sections.push(e.category);
+        }
+    }
+    sections
+}
 pub fn glyph(id: &str) -> &'static str {
     match id {
         "home" => "\u{e80f}",
@@ -165,7 +180,15 @@ impl App {
                             }
                         }
                         "mouse.chars" => controls.push(numeric("number", &value, 0, 100)),
-                        _ => controls.push(toggle(&action, &title, value == true)),
+                        _ => match domain::numeric_bounds(id) {
+                            Some((min, max)) => controls.push(numeric(
+                                if max <= 32 { "slider" } else { "number" },
+                                &value,
+                                min,
+                                max,
+                            )),
+                            None => controls.push(toggle(&action, &title, value == true)),
+                        },
                     }
                 } else {
                     sub = self
@@ -252,6 +275,67 @@ impl App {
         }
         r
     }
+    // Generate the complete editor from the same registry used by profiles and search.
+    fn controls_page(&self) -> Vec<Value> {
+        let sections = direct_categories();
+        let mut labels = vec![self.t("All categories", "همهٔ دسته‌ها")];
+        labels.extend(sections.iter().map(|cat| self.name(cat)));
+        let index = if self.control_filter < labels.len() {
+            self.control_filter
+        } else {
+            0
+        };
+        let filter = self.t("Category", "دسته‌بندی");
+        let mut groups = vec![group(
+            "",
+            vec![row(
+                "filter",
+                &filter,
+                self.t(
+                    "Changes stay in your draft until you apply them.",
+                    "تغییرها تا زمان اعمال در پیش‌نویس می‌مانند.",
+                ),
+                vec![choice("controlFilter", &filter, labels, index)],
+            )],
+        )];
+        for (i, cat) in sections.into_iter().enumerate() {
+            if index != 0 && i + 1 != index {
+                continue;
+            }
+            let mut rows = Vec::new();
+            if cat == "audio" {
+                rows.push(self.output_selector());
+            }
+            rows.extend(direct_in(cat).map(|id| self.item(id, false)));
+            groups.push(group(self.name(cat), rows));
+        }
+        groups
+    }
+    fn output_selector(&self) -> Value {
+        let label = self.t("Control output", "هدف کنترل صدا");
+        let mut names: Vec<_> = self
+            .outputs
+            .iter()
+            .map(|o| self.output_name(&o.id))
+            .collect();
+        let index = self
+            .outputs
+            .iter()
+            .position(|o| o.id == self.target)
+            .unwrap_or_else(|| {
+                names.push(self.output_name(&self.target));
+                names.len() - 1
+            });
+        row(
+            "output",
+            &label,
+            self.t(
+                "Only controls the selected device. The Windows default stays the same.",
+                "فقط دستگاه انتخابی کنترل می‌شود. پیش‌فرض ویندوز تغییر نمی‌کند.",
+            ),
+            vec![choice("output", &label, names, index)],
+        )
+    }
     fn category(&self) -> Vec<Value> {
         let mut groups = Vec::new();
         let mut add = |name: String, items: &[&str]| {
@@ -289,23 +373,37 @@ impl App {
             }
             "accessibility" => add(self.t("Keyboard", "صفحه‌کلید"), &["keyboard.cues"]),
             "audio" => {
-                let label = self.t("Control output", "هدف کنترل صدا");
-                let mut names: Vec<_> = self
-                    .outputs
-                    .iter()
-                    .map(|o| self.output_name(&o.id))
-                    .collect();
-                let index = self
-                    .outputs
-                    .iter()
-                    .position(|o| o.id == self.target)
-                    .unwrap_or_else(|| {
-                        names.push(self.output_name(&self.target));
-                        names.len() - 1
-                    });
-                groups.push(group(self.t("Output","خروجی"),vec![row("output",&label,self.t("Only controls the selected device. The Windows default stays the same.","فقط دستگاه انتخابی کنترل می‌شود. پیش‌فرض ویندوز تغییر نمی‌کند."),vec![choice("output",&label,names,index)]),self.item("audio.volume",false),self.item("audio.mute",false)]));
+                groups.push(group(
+                    self.t("Output", "خروجی"),
+                    vec![
+                        self.output_selector(),
+                        self.item("audio.volume", false),
+                        self.item("audio.mute", false),
+                    ],
+                ));
             }
             _ => {}
+        }
+        let extra: Vec<_> = direct_in(&self.page)
+            .filter(|id| {
+                !matches!(
+                    *id,
+                    "mouse.speed"
+                        | "mouse.locate"
+                        | "mouse.hideTyping"
+                        | "mouse.lines"
+                        | "mouse.chars"
+                        | "keyboard.delay"
+                        | "keyboard.rate"
+                        | "keyboard.cues"
+                        | "audio.volume"
+                        | "audio.mute"
+                )
+            })
+            .map(|id| self.item(id, false))
+            .collect();
+        if !extra.is_empty() {
+            groups.push(group(self.t("More controls", "کنترل‌های بیشتر"), extra));
         }
         for kind in ["info", "link", "manual"] {
             let rows: Vec<_> = catalog::entries()
@@ -484,6 +582,10 @@ impl App {
     pub fn search(&self, q: &str) -> Value {
         let mut items = Vec::new();
         self.net_search(q, &mut items);
+        let query = catalog::normalize(q.trim_start_matches('>'));
+        if query.is_empty() || catalog::normalize("all controls direct settings edit here همهٔ کنترل‌ها تنظیمات مستقیم ویرایش در برنامه").contains(&query) {
+            items.push(json!({"label":self.t("All controls","همهٔ کنترل‌ها"),"a":"nav:controls","icon":"\u{e9e9}","group":self.t("Commands","فرمان‌ها")}));
+        }
         if q.is_empty() || q.starts_with('>') {
             for (a, label, g) in [
                 (
@@ -608,7 +710,15 @@ impl App {
         let mut actions = vec![];
         let mut title = self.name(&self.page);
         let mut groups = match self.page.as_str() {
+            "controls" => {
+                title = self.t("All controls", "همهٔ کنترل‌ها");
+                actions.push(btn("refresh", self.t("Refresh", "تازه‌خوانی")));
+                self.controls_page()
+            }
             "home" => {
+                if !self.editing_pins {
+                    actions.push(json!({"a":"nav:controls","label":self.t("All controls","همهٔ کنترل‌ها"),"primary":true}));
+                }
                 actions.push(btn(
                     "pins",
                     if self.editing_pins {

@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Automation;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Documents;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using D = System.Collections.Generic.Dictionary<string,object>;
@@ -43,9 +44,22 @@ public partial class View {
   var header=new WrapPanel{VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Right};
   foreach(D spec in A(data,"actions"))header.Children.Add(ButtonFor(spec));
   var head=GridOf(-1,0);var title=Txt(S(data,"title"),20,"ink",true);
-  Put(head,title);Put(head,header,1);
+  var heading=new DockPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,10,0)};
+  if(page=="home")Docked(heading,Brand(),Dock.Left);
+  heading.Children.Add(title);
+  heading.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+  header.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+  double headWidth=heading.DesiredSize.Width+header.DesiredSize.Width+18;
+  Put(head,heading);Put(head,header,1);
   head.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});head.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
-  head.SizeChanged+=(o,e)=>{bool narrow=e.NewSize.Width<520*scale;Grid.SetColumn(header,narrow?0:1);Grid.SetRow(header,narrow?1:0);header.HorizontalAlignment=narrow?HorizontalAlignment.Left:HorizontalAlignment.Right;};
+  Action<double> sizeHead=w=>{
+   bool narrow=w<headWidth;
+   Grid.SetColumn(header,narrow?0:1);Grid.SetRow(header,narrow?1:0);
+   header.HorizontalAlignment=narrow?HorizontalAlignment.Left:HorizontalAlignment.Right;
+   header.Margin=new Thickness(0,narrow&&header.Children.Count>0?8:0,0,0);
+   header.MaxWidth=Math.Max(100,w);
+  };
+  sizeHead(0);head.SizeChanged+=(o,e)=>sizeHead(e.NewSize.Width);
   head.MinHeight=36;main.Children.Add(head);
   var groups=A(data,"groups").Cast<D>().ToList();
   if(!groups.Any(x=>S(x,"special")=="tests"))StopInternetChecks();
@@ -61,12 +75,18 @@ public partial class View {
   string next=count>0?"review":B(data,"undoable")?"undoLast":"refresh";
   string action=count>0?T("Review changes","مرور تغییرات"):B(data,"undoable")?T("Review undo","مرور بازگشت"):T("Refresh","تازه‌خوانی");
   var specAction=Spec(next,action);specAction["ghost"]=true;
-  var act=ButtonFor(specAction);act.Content=Txt(action,12,"muted");act.MinHeight=26;act.Margin=new Thickness(1);act.MaxWidth=160;
+  var act=ButtonFor(specAction);
+  var nextAction=new DockPanel();
+  var symbol=Glyph(next=="refresh"?"\uE72C":next=="undoLast"?"\uE7A7":"\uE8FD",13,count>0?"accent":"muted");
+  symbol.Margin=new Thickness(0,0,7,0);Docked(nextAction,symbol,Dock.Left);
+  nextAction.Children.Add(Txt(action,12,count>0?"accent":"muted",count>0));
+  act.Content=nextAction;act.MinHeight=26;act.Margin=new Thickness(1);act.MaxWidth=160;
   Docked(bottom,act,Dock.Right);regions.Add(act);
   var msg=Txt(status,12,error!=""?"error":count>0?"accent":"muted",count>0);
   msg.MaxHeight=62;msg.ToolTip=status;msg.TextTrimming=TextTrimming.CharacterEllipsis;
   if(count>0){msg.Cursor=Cursors.Hand;msg.MouseLeftButtonUp+=delegate{Send("review");};}
-  bottom.Children.Add(msg);
+  var stateGlyph=Glyph(error!=""?"\uE783":count>0?"\uE70F":"\uE73E",13,error!=""?"error":count>0?"accent":"muted");
+  stateGlyph.Margin=new Thickness(0,0,8,0);Docked(bottom,stateGlyph,Dock.Left);bottom.Children.Add(msg);
   Docked(surface,new Border{Child=bottom,BorderThickness=new Thickness(0,1,0,0),BorderBrush=C("line")},Dock.Bottom);
   surface.Children.Add(workspace);
   root.Children.Clear();BackgroundLight();root.Children.Add(frame);UpdateWashes(glassRunning);ResizeView();
@@ -98,6 +118,7 @@ public partial class View {
   submit=ButtonFor(Obj(diff,"apply"));submit.MinWidth=123;buttons.Children.Add(submit);footer.Children.Add(buttons);ValidationChanged();
   Docked(dock,footer,Dock.Bottom);
   var rows=new StackPanel();
+  var comparisons=new List<Action<bool>>();
   var header=GridOf(-1,70,58);header.Margin=new Thickness(0,0,0,10);
   Put(header,Txt(T("Setting","تنظیم"),12,"muted"));Put(header,Txt(T("Current","فعلی"),12,"muted"),1);Put(header,Txt(T("New","پیشنهاد"),12,"muted"),2);
   rows.Children.Add(header);
@@ -105,11 +126,38 @@ public partial class View {
    var row=new StackPanel();var line=GridOf(31,-1,70,58);
    var check=Field(Obj(r,"check"),"check");Put(line,check);
    var label=Txt(S(r,"title"),13);label.Margin=new Thickness(3,0,4,0);Put(line,label,1);
-   Put(line,Txt(S(r,"old"),13,"muted"),2);Put(line,Txt(S(r,"new"),13,B(r,"risk")?"warning":"accent",true),3);row.Children.Add(line);
+   var before=Txt(S(r,"old"),13,"muted");
+   var after=Txt(S(r,"new"),13,B(r,"risk")?"warning":"accent",true);
+   Typography.SetNumeralAlignment(before,FontNumeralAlignment.Tabular);
+   Typography.SetNumeralAlignment(after,FontNumeralAlignment.Tabular);
+   Put(line,before,2);Put(line,after,3);row.Children.Add(line);
+   var pair=GridOf(-1,-1);pair.Margin=new Thickness(31,4,0,0);
+   pair.Visibility=Visibility.Collapsed;row.Children.Add(pair);
+   var oldValue=new StackPanel();var newValue=new StackPanel();Put(pair,oldValue);Put(pair,newValue,1);
+   oldValue.Children.Add(Txt(T("Current","فعلی"),12,"muted"));newValue.Children.Add(Txt(T("New","پیشنهاد"),12,"muted"));
+   comparisons.Add(tight=>{
+    if(tight){
+     line.Children.Remove(before);line.Children.Remove(after);
+     oldValue.Children.Add(before);newValue.Children.Add(after);
+    }else{
+     oldValue.Children.Remove(before);newValue.Children.Remove(after);
+     Put(line,before,2);Put(line,after,3);
+    }
+    Grid.SetColumnSpan(label,tight?3:1);
+    pair.Visibility=tight?Visibility.Visible:Visibility.Collapsed;
+   });
    if(S(r,"sub")!=""){var sub=Txt(S(r,"sub"),12,"muted");sub.Margin=new Thickness(31,2,0,0);row.Children.Add(sub);}
    rows.Children.Add(new Border{MinHeight=60,Padding=new Thickness(0,10,0,9),BorderThickness=new Thickness(0,1,0,0),BorderBrush=C("line"),Child=row});
   }
   foreach(object warning in A(diff,"warnings")){var w=Txt(warning.ToString(),12,"warning");w.Margin=new Thickness(0,12,0,0);rows.Children.Add(w);}
+  bool isTight=false;
+  Action adapt=()=>{
+   bool tight=ActualWidth<480||rows.ActualWidth<262*scale;
+   if(isTight==tight)return;
+   isTight=tight;header.Visibility=tight?Visibility.Collapsed:Visibility.Visible;
+   foreach(var swap in comparisons)swap(tight);
+  };
+  rows.SizeChanged+=(o,e)=>adapt();
   reviewScroll=Scroll(rows);dock.Children.Add(reviewScroll);
   return new Border{Child=dock,BorderBrush=C("line"),BorderThickness=new Thickness(1,0,0,0)};
  }

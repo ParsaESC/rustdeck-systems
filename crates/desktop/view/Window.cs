@@ -22,6 +22,10 @@ public partial class View {
  double scale=1;
  D data=new D(),config,prefs,look;
  Dictionary<string,Brush> brushes=new Dictionary<string,Brush>();
+ readonly FontFamily latinFont=new FontFamily("Segoe UI Variable Text, Segoe UI");
+ readonly FontFamily persianFont=new FontFamily(new Uri(AppDomain.CurrentDomain.BaseDirectory),"./fonts/#Vazirmatn, Segoe UI");
+ string lastFamily;
+ FontFamily hostFont;
  Dictionary<string,string> invalid=new Dictionary<string,string>();
  BlockingCollection<Action> work=new BlockingCollection<Action>();
  Thread worker;
@@ -77,12 +81,21 @@ public partial class View {
    }
    if(mode=="black")brushes["frame"]=Brushes.Black;
   }
-  if(B(prefs,"accent")){
+  bool useAccent=B(prefs,"accent");
+  if(useAccent){
    var c=SystemParameters.WindowGlassColor;c.A=255;
    double l=Lum(c);
    if(Math.Max((l+.05)/.05,1.05/(l+.05))>=4.5){
     brushes["accent"]=new SolidColorBrush(c);brushes["onAccent"]=l>.179?Brushes.Black:Brushes.White;
    }
+  }
+  if(follow||useAccent){
+   // Derive hover and pressed states from the chosen accent. The built-in
+   // orange variants may be unreadable with a host's accent text color.
+   var baseColor=Tone("accent",1);var text=Tone("onAccent",1);
+   var edge=Lum(baseColor)>Lum(text)?Colors.White:Colors.Black;
+   brushes["accentHover"]=new SolidColorBrush(Mix(baseColor,edge,.09));
+   brushes["accentDown"]=new SolidColorBrush(Mix(baseColor,edge,.16));
   }
   if(hc){
    foreach(string s in new[]{"frame","pane","field","group","overlay","sidebar"})brushes[s]=SystemColors.WindowBrush;
@@ -94,9 +107,16 @@ public partial class View {
   scale=I(look,"text_percent",100)/100.0;
   object percent=Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Accessibility","TextScaleFactor",100);
   if(percent is int)scale*=Math.Max(1,Math.Min(2.25,(int)percent/100.0));
-  var ff=fa?new FontFamily(new Uri(AppDomain.CurrentDomain.BaseDirectory),"./fonts/#Vazirmatn, Segoe UI"):new FontFamily("Segoe UI Variable Text, Segoe UI");
+  var ff=fa?persianFont:latinFont;
   string host=S(look,"font");
-  if(follow&&host!=""&&!fa)foreach(var font in Fonts.SystemFontFamilies)if(string.Equals(font.Source,host,StringComparison.OrdinalIgnoreCase)){ff=font;break;}
+  if(follow&&host!=""&&!fa){
+   if(lastFamily!=host){
+    lastFamily=host;hostFont=null;
+    foreach(var font in Fonts.SystemFontFamilies)
+     if(string.Equals(font.Source,host,StringComparison.OrdinalIgnoreCase)){hostFont=font;break;}
+   }
+   if(hostFont!=null)ff=hostFont;
+  }
   root.FlowDirection=fa?FlowDirection.RightToLeft:FlowDirection.LeftToRight;
   TextElementFont(ff);
   string style=mat+dark+hc+S(Obj(look,"glass"),"frost")+S(Obj(look,"glass"),"tint")+S(Obj(look,"glass"),"refraction")+S(Obj(look,"glass"),"saturation");

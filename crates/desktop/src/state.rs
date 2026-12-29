@@ -20,6 +20,7 @@ pub struct App {
     pub prefs: Value,
     pub pins: Vec<String>,
     pub editing_pins: bool,
+    pub control_filter: usize,
     pub look: Value,
     pub page: String,
     pub back: Vec<String>,
@@ -67,6 +68,7 @@ impl App {
             prefs,
             pins: saved,
             editing_pins: false,
+            control_filter: 0,
             profiles: vec![],
             runs: vec![],
             obs: BTreeMap::new(),
@@ -505,6 +507,12 @@ impl App {
                 self.refresh();
                 self.power_change(self.battery)?
             }
+            "nav" if arg == "controls" => {
+                self.go("controls");
+                self.control_filter = 0;
+                self.refresh();
+            }
+            "controlFilter" => self.control_filter = idx,
             "nav" => {
                 if let Some(e) = catalog::find(arg) {
                     if e.category == "network" {

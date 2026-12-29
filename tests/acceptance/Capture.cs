@@ -21,6 +21,22 @@ public partial class View {
   tests.Enqueue(()=>Send("pref:lang","1"));
   tests.Enqueue(()=>Send("pref:theme","2"));
   tests.Enqueue(()=>Capture("home"));
+  tests.Enqueue(()=>Send("nav:controls"));
+  tests.Enqueue(()=>{
+   if(S(data,"page")!="controls" || !anchors.ContainsKey("mouse.speed") || !anchors.ContainsKey("system.beep") || !anchors.ContainsKey("accessibility.caretWidth"))throw new Exception("Direct control missing");
+   Capture("all-controls");
+  });
+  tests.Enqueue(()=>Send("controlFilter","1"));
+  tests.Enqueue(()=>{if(anchors.ContainsKey("audio.volume") || !anchors.ContainsKey("mouse.speed"))throw new Exception("Control filter failed");});
+  tests.Enqueue(()=>Send("controlFilter","0"));
+  tests.Enqueue(()=>{
+   var input=FindFirst<System.Windows.Controls.TextBox>(tags["set:effects.menuDelay"]);
+   if(input==null)throw new Exception("Menu delay input missing");
+   Send("set:effects.menuDelay",ReadFieldDigits(input.Text)=="175"?"176":"175");
+  });
+  tests.Enqueue(()=>Send("review"));
+  tests.Enqueue(()=>{if(!B(data,"review"))throw new Exception("Expanded setting not reviewable");});
+  tests.Enqueue(()=>Send("discard"));
   tests.Enqueue(()=>Send("nav:network"));
   tests.Enqueue(()=>Capture("network"));
   tests.Enqueue(()=>Send("net:1"));
@@ -28,6 +44,10 @@ public partial class View {
   tests.Enqueue(()=>{if(plot==null)throw new Exception("Traffic panel missing");foreach(Dictionary<string,object> g in A(data,"groups"))if(S(g,"special")=="chart")StartMeter(S(g,"id"));});
   for(int j=0;j<6;j++)tests.Enqueue(()=>{});tests.Enqueue(()=>Send("net:3"));
   tests.Enqueue(()=>Capture("connection-tests"));
+  tests.Enqueue(()=>Send("net:5"));
+  tests.Enqueue(()=>Capture("health"));
+  tests.Enqueue(()=>Send("net:6"));
+  tests.Enqueue(()=>Capture("calculator"));
   tests.Enqueue(()=>Send("net:4"));
   tests.Enqueue(()=>Send("nav:home"));
   tests.Enqueue(()=>Send("template:0"));

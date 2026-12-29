@@ -10,7 +10,7 @@ Review Windows settings in English or Persian. Compare a draft with live values,
 ## Start here
 
 1. Download the **portable-x64** ZIP from Releases. Compare its SHA-256 with the published SHA256SUMS.txt. Extract the entire archive and open **rustdeck.exe** as a standard user.
-2. Press **Ctrl+K** and search for a setting. Try **Pointer speed**. Adjust it, open **Review changes** and compare the values. **Discard** cancels the draft. **Apply** changes Windows.
+2. Open **Home → All controls** for the 39 direct settings or press **Ctrl+K** and search for a setting. Try **Pointer speed**. Adjust it, open **Review changes** and compare the values. **Discard** cancels the draft. **Apply** changes Windows.
 3. Save a profile, pin a control or review a previous run under **History**. A later external change can make a restore unsafe. Check the current value before proceeding.
 
 Switch languages in **Preferences**. The layout mirrors for right-to-left input. [Persian quick start](docs/fa-IR.md) · [Contributor agent guide](AGENTS.md)
@@ -19,14 +19,26 @@ Switch languages in **Preferences**. The layout mirrors for right-to-left input.
 
 ### What you can change
 
-- Pointer speed, Ctrl to locate, hiding the pointer while typing, vertical and horizontal scrolling.
-- Keyboard repeat delay, repeat rate and access key cues.
-- Volume and mute for an audio output identified by its endpoint.
-- Other entries offer read-only details or open Windows Settings. See the [route matrix](docs/coverage.md) for all 219 entries. Some destinations require particular hardware or Windows editions.
+| Area | Direct controls | Examples |
+|---|---:|---|
+| Devices | 15 | Pointer speed, ClickLock, hover time, wheel behavior, keyboard repeat and cues |
+| Audio | 2 | Volume and mute for a selected output |
+| Accessibility | 6 | Caret width, focus borders, animation preference, message duration |
+| Personalization | 9 | Menu delay, tooltips, list scrolling and shadows in compatible applications |
+| System | 6 | Window arrangement, dragging, snap resizing and system beep |
+| Display | 1 | Font smoothing |
+
+The [route matrix](docs/coverage.md) lists all 248 entries, including read-only details, manual paths and links to Windows Settings. Some destinations depend on hardware or Windows edition. Windows controls default app selection. Individual snap behaviors depend on window arrangement being enabled.
+
+![All controls with the category selector](docs/screenshots/all-controls.png)
 
 ### Network and appearance
 
-**Network & internet** has adapter information, addressing, live traffic, tests and links to Windows configuration. The optional DNS test resolves www.microsoft.com through Windows. The HTTPS test requests Microsoft headers. The download test retrieves a 5 MB sample from speed.cloudflare.com. These services can see requests and source addresses. Data charges may apply.
+**Network & internet** includes local adapter health, IP and DNS information, a transfer-time calculator and a traffic graph. Start monitoring to compare upload and download, switch units or time ranges, pause, reset or copy samples as CSV. Usage alerts are advisory and count only monitored traffic. Windows handles changes to connections, DNS and proxy settings.
+
+![Connection checks and network navigation](docs/screenshots/connection-tests.png)
+
+The optional DNS test resolves www.microsoft.com through Windows. The HTTPS test requests Microsoft headers. The download test retrieves a 5 MB sample from speed.cloudflare.com. These services can see requests and source addresses. Data charges may apply.
 
 **Preferences → Window material** includes Solid, Mica, Acrylic and Liquid glass. Automatic uses the host appearance when available and otherwise requests Mica. Liquid glass processes desktop imagery locally on the GPU and can exclude the window from screen recordings. Availability depends on Windows, graphics support and accessibility preferences.
 
@@ -35,6 +47,7 @@ Switch languages in **Preferences**. The layout mirrors for right-to-left input.
 Use PowerShell from the extracted portable folder. The console and GUI share validation, storage and write checks.
 
 ```powershell
+.\rustdeck.com controls --json
 .\rustdeck.com search 'mouse speed' --json
 .\rustdeck.com search 'mouse' --fa
 .\rustdeck.com get mouse.speed

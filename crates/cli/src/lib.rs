@@ -27,6 +27,8 @@ struct Options {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// List directly editable settings and input types without reading this computer.
+    Controls,
     /// Search local English and Persian settings. Never reads hardware.
     Search { query: String },
     /// Read a live value by ID.
@@ -88,6 +90,17 @@ enum ProfileCommand {
 }
 
 type Result<T> = std::result::Result<T, String>;
+
+fn control_catalog(fa: bool) -> Vec<Value> {
+    catalog::entries().iter().filter(|e|e.kind=="direct").map(|e|{
+        let input=if e.id=="mouse.lines" {
+            json!({"type":"integer_or_page","min":0,"max":u32::MAX-1})
+        }else if let Some((min,max))=domain::numeric_bounds(e.id){
+            json!({"type":"integer","min":min,"max":max})
+        }else{json!({"type":"boolean"})};
+        json!({"id":e.id,"title":e.title(fa),"category":e.category,"input":input,"target":if e.id.starts_with("audio."){"output"}else{"user"}})
+    }).collect()
+}
 
 fn setting_value(id: &str, text: &str) -> Result<Value> {
     let value = match (id, text) {
@@ -378,6 +391,7 @@ fn dispatch(
     }: Options,
 ) -> Result<i32> {
     match cmd {
+        Command::Controls => show(as_json, Value::Array(control_catalog(fa)))?,
         Command::Search { query } => {
             let hits = catalog::search(&query);
             if as_json {
@@ -586,6 +600,33 @@ mod tests {
                 Options::try_parse_from(args.iter().copied().chain(["--dry-run", "--apply"]))
                     .is_err()
             );
+        }
+    }
+    #[test]
+    fn advertised_controls_use_valid_inputs_in_both_languages() {
+        let english = control_catalog(false);
+        assert_eq!(
+            english.len(),
+            catalog::entries()
+                .iter()
+                .filter(|e| e.kind == "direct")
+                .count()
+        );
+        for (row, translated) in english.iter().zip(control_catalog(true)) {
+            let id = row["id"].as_str().unwrap();
+            assert_eq!(row["id"], translated["id"]);
+            assert_eq!(row["input"], translated["input"]);
+            assert!(!translated["title"].as_str().unwrap().trim().is_empty());
+            let input = &row["input"];
+            if input["type"] == "boolean" {
+                for value in ["true", "false"] {
+                    assert!(setting_value(id, value).is_ok(), "{id}");
+                }
+            } else {
+                for bound in ["min", "max"] {
+                    assert!(setting_value(id, &input[bound].to_string()).is_ok(), "{id}");
+                }
+            }
         }
     }
     #[test]

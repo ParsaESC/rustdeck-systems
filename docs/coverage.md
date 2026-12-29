@@ -2,17 +2,25 @@
 
 Reference system • Windows 11 Home x64, 10.0.26300.10251 • 2026-12-29
 
-The matrix records the catalog test on this build. The search test checked English and Persian titles, identifier uniqueness, route resolution and allowlisted launch targets. Live read-only probes ran separately in the Windows adapter test suite. No live settings were changed. Opening each individual Windows page and visually verifying its destination remains untested.
+The matrix records the catalog test on this build. The search test checked English and Persian titles, identifier uniqueness, route resolution and allowlisted launch targets. Live read-only probes ran separately in the Windows adapter test suite. These probes made no changes. Opening each individual Windows page and visually verifying its destination remains untested.
 
 | Measure | Result | Scope |
 |---|---:|---|
 | Required Windows URI suffixes indexed | 110/110 | Product specification §8 |
 | Distinct documented URI suffixes indexed | 179/220 | Includes 69 additional conditional or less common Windows pages |
-| Discoverable by title in both languages | 219/219 | Includes 19 navigation destinations |
-| Direct controls | 10/200 | All entries except navigation |
+| Discoverable by title in both languages | 248/248 | Includes 19 navigation destinations |
+| Direct controls | 39/229 | All entries except navigation |
 | Read-only information | 7/7 | Seven information groups. Displays can include multiple monitors |
-| Live reads of direct controls | 10/10 | Windows adapter tests, including Core Audio on two outputs |
-| Live rollback tests | 0/10 | Needs a separate authorized test account or VM. See QA for simulated changes |
+| Live reads of direct controls | 39/39 | Windows adapter tests, including Core Audio on two outputs |
+| Live rollback tests | 0/39 | Needs a separate authorized test account or VM. See QA for simulated changes |
+
+## Direct controls
+
+The Windows provider uses 37 current-user [SystemParametersInfoW actions](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow) plus two Core Audio settings per selected endpoint. The adapter tests checked every live read and the setter argument slots without issuing Windows writes. Reproduce the read-only pass on an interactive Windows desktop with `cargo test --locked -p deck-windows live_reads -- --ignored --nocapture`.
+
+- UI effects, sound captions, keyboard preference and font smoothing affect compatible controls. Some apps implement their own appearance. Hover settings affect controls that honor the Windows defaults.
+- Menu and tooltip fading depend on their corresponding animation switches. Window docking, restoring by dragging and vertical expansion require Snap windows.
+- Numeric controls use conservative editable intervals defined in `domain::numeric_bounds`. A preexisting custom value outside the interval prevents editing so RustDeck cannot overwrite a value it could not restore.
 
 ## Documentation comparison
 
@@ -61,6 +69,35 @@ The method and date apply to every row below. Run `cargo test --locked -p catalo
 | Underline access keys | `devices/keyboard` | `keyboard.cues` | direct | — | — | Indexed |
 | Output volume | `audio/output` | `audio.volume` | direct | — | Requires a connected audio output | Indexed |
 | Mute output | `audio/output` | `audio.mute` | direct | — | Requires a connected audio output | Indexed |
+| Move pointer to default dialog button | `devices/mouse` | `mouse.snap` | direct | — | — | Indexed |
+| ClickLock for dragging | `devices/mouse` | `mouse.clickLock` | direct | — | — | Indexed |
+| Pointer shadow | `devices/mouse` | `mouse.shadow` | direct | — | — | Indexed |
+| Hover delay (ms) | `devices/mouse` | `mouse.hoverTime` | direct | — | — | Indexed |
+| Hover area width (px) | `devices/mouse` | `mouse.hoverWidth` | direct | — | — | Indexed |
+| Hover area height (px) | `devices/mouse` | `mouse.hoverHeight` | direct | — | — | Indexed |
+| Prefer keyboard navigation in supported apps | `devices/keyboard` | `keyboard.preference` | direct | — | — | Indexed |
+| Animation effects in apps | `accessibility/visual` | `accessibility.animations` | direct | — | — | Indexed |
+| Ask apps to caption sounds | `accessibility/visual` | `accessibility.showSounds` | direct | — | — | Indexed |
+| Focus border width (px) | `accessibility/visual` | `accessibility.focusWidth` | direct | — | — | Indexed |
+| Focus border height (px) | `accessibility/visual` | `accessibility.focusHeight` | direct | — | — | Indexed |
+| Notification duration (seconds) | `accessibility/visual` | `accessibility.messageDuration` | direct | — | — | Indexed |
+| Animate drop-down lists | `personalization/effects` | `effects.comboAnimation` | direct | — | — | Indexed |
+| Smooth scrolling in list boxes | `personalization/effects` | `effects.smoothLists` | direct | — | — | Indexed |
+| Animate menus | `personalization/effects` | `effects.menuAnimation` | direct | — | — | Indexed |
+| Fade animated menus instead of sliding | `personalization/effects` | `effects.menuFade` | direct | — | — | Indexed |
+| Fade selected menu items | `personalization/effects` | `effects.selectionFade` | direct | — | — | Indexed |
+| Animate tooltips | `personalization/effects` | `effects.tooltipAnimation` | direct | — | — | Indexed |
+| Fade animated tooltips instead of sliding | `personalization/effects` | `effects.tooltipFade` | direct | — | — | Indexed |
+| Submenu delay (ms) | `personalization/effects` | `effects.menuDelay` | direct | — | — | Indexed |
+| Shadows on supported windows | `personalization/effects` | `effects.dropShadow` | direct | — | — | Indexed |
+| System warning beep | `system/sounds` | `system.beep` | direct | — | — | Indexed |
+| Smooth font edges | `display/text` | `display.smoothing` | direct | — | — | Indexed |
+| Text cursor thickness (px) | `accessibility/visual` | `accessibility.caretWidth` | direct | — | — | Indexed |
+| Snap windows | `system/multitasking` | `system.arrange` | direct | — | — | Indexed |
+| Snap by dragging to a screen edge | `system/multitasking` | `system.dock` | direct | — | — | Indexed |
+| Restore maximized windows by dragging the title bar | `system/multitasking` | `system.dragRestore` | direct | — | — | Indexed |
+| Expand vertically when resizing to a screen edge | `system/multitasking` | `system.snapSize` | direct | — | — | Indexed |
+| Show window contents while dragging | `system/multitasking` | `system.dragContent` | direct | — | — | Indexed |
 | Windows build | `system` | `info.build` | info | — | — | Indexed |
 | Physical memory | `system` | `info.memory` | info | — | — | Indexed |
 | Free space on system drive | `system` | `info.storage` | info | — | — | Indexed |

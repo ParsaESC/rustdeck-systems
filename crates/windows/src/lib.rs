@@ -235,7 +235,7 @@ mod tests {
             seen += 1;
             println!("{}: OK", entry.id);
         }
-        assert_eq!(seen, 8);
+        assert_eq!(seen, 37);
         let outputs = provider.outputs().unwrap();
         println!("{} connected outputs", outputs.len());
         for output in outputs {

@@ -28,6 +28,35 @@ keyboard.rate	Key repeat rate	keyboard speed,repeat speed	Devices / Keyboard
 keyboard.cues	Underline access keys	keyboard cues,shortcuts	Devices / Keyboard
 audio.volume	Output volume	volume,sound,speaker volume,headphones	Audio / Output
 audio.mute	Mute output	mute,silence,unmute	Audio / Output
+mouse.snap	Move pointer to default dialog button	Snap To,mouse snap,default button	Devices / Mouse
+mouse.clickLock	ClickLock for dragging	hold to drag,mouse click lock	Devices / Mouse
+mouse.shadow	Pointer shadow	cursor shadow,mouse shadow	Devices / Mouse
+mouse.hoverTime	Hover delay (ms)	hover time,mouse wait	Devices / Mouse
+mouse.hoverWidth	Hover area width (px)	mouse hover rectangle width	Devices / Mouse
+mouse.hoverHeight	Hover area height (px)	mouse hover rectangle height	Devices / Mouse
+keyboard.preference	Prefer keyboard navigation in supported apps	keyboard interface,keyboard preference,tab navigation	Devices / Keyboard
+accessibility.animations	Animation effects in apps	client area animation,reduce motion,visual effects	Accessibility / Visual preferences
+accessibility.showSounds	Ask apps to caption sounds	show sounds,sound captions,visual cues	Accessibility / Visual preferences
+accessibility.focusWidth	Focus border width (px)	keyboard focus rectangle sides	Accessibility / Visual preferences
+accessibility.focusHeight	Focus border height (px)	keyboard focus rectangle top bottom	Accessibility / Visual preferences
+accessibility.messageDuration	Notification duration (seconds)	notification timeout,toast,popup duration	Accessibility / Visual preferences
+effects.comboAnimation	Animate drop-down lists	combo box animation,slide open	Personalization / Visual effects
+effects.smoothLists	Smooth scrolling in list boxes	smooth scroll,lists	Personalization / Visual effects
+effects.menuAnimation	Animate menus	menu animation,slide menus	Personalization / Visual effects
+effects.menuFade	Fade animated menus instead of sliding	menu fade transition	Personalization / Visual effects
+effects.selectionFade	Fade selected menu items	selection fade animation	Personalization / Visual effects
+effects.tooltipAnimation	Animate tooltips	tooltip motion,tool tip animation	Personalization / Visual effects
+effects.tooltipFade	Fade animated tooltips instead of sliding	tooltip fade transition	Personalization / Visual effects
+effects.menuDelay	Submenu delay (ms)	menu delay,submenu hover time	Personalization / Visual effects
+effects.dropShadow	Shadows on supported windows	drop shadow,menu shadows	Personalization / Visual effects
+system.beep	System warning beep	warning sound,system alerts	System / Sounds
+display.smoothing	Smooth font edges	font smoothing,text antialiasing	Display / Text
+accessibility.caretWidth	Text cursor thickness (px)	caret width,text insertion cursor	Accessibility / Visual preferences
+system.arrange	Snap windows	window arrangement,window snapping	System / Multitasking
+system.dock	Snap by dragging to a screen edge	window docking,drag snap	System / Multitasking
+system.dragRestore	Restore maximized windows by dragging the title bar	drag from maximize,window restore	System / Multitasking
+system.snapSize	Expand vertically when resizing to a screen edge	snap sizing,vertical maximize	System / Multitasking
+system.dragContent	Show window contents while dragging	drag full windows,window preview	System / Multitasking
 info.build	Windows build	version,os build	System / Specifications
 info.memory	Physical memory	ram,total ram	System / Specifications
 info.storage	Free space on system drive	disk,storage space	System / Storage

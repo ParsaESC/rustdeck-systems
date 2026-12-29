@@ -31,9 +31,9 @@ public partial class View {
  }
  void Layer(FrameworkElement el,double width,bool search){
   Dismiss(false);origin=Keyboard.FocusedElement;frame.IsEnabled=false;
-  overlay=new Grid{Background=ColorBrush("#65000000")};
+  overlay=new Grid{Background=SystemParameters.HighContrast?SystemColors.WindowBrush:ColorBrush("#65000000")};
   var box=new Border{Margin=new Thickness(search&&root.ActualWidth<656?0:16),MaxWidth=width,MaxHeight=search?840:620,VerticalAlignment=search?VerticalAlignment.Top:VerticalAlignment.Center,
-   Background=C("overlay"),BorderBrush=C("line"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Padding=new Thickness(search?12:20),Child=el};
+   Background=C("overlay"),BorderBrush=Finish("rim"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(12),Padding=new Thickness(search?12:20),Child=el};
   if(search&&root.ActualWidth>=656)box.Margin=new Thickness(16,48,16,16);
   KeyboardNavigation.SetTabNavigation(overlay,KeyboardNavigationMode.Cycle);
   overlay.Children.Add(box);root.Children.Add(overlay);Fade(box);
@@ -64,12 +64,16 @@ public partial class View {
  void OpenSearch(string q){
   if(overlay!=null)Dismiss(false);
   var layout=new DockPanel();
-  var input=new DockPanel{Margin=new Thickness(0,0,0,6)};
+  var input=new DockPanel{Margin=new Thickness(6,1,2,1)};
   var lens=Glyph("\uE721",17);lens.Margin=new Thickness(8,0,12,0);Docked(input,lens,Dock.Left);
   Docked(input,ButtonFor(Spec("close",T("Close search","بستن جست‌وجو"),"\uE711")),Dock.Right);
-  var box=new TextBox{Text=q,MaxLength=150,MinHeight=36,Background=C("field"),Foreground=C("ink"),CaretBrush=C("ink"),BorderBrush=C("focus"),FontSize=15*scale,Padding=new Thickness(8,4,8,4),VerticalContentAlignment=VerticalAlignment.Center};
+  var box=new TextBox{Text=q,MaxLength=150,MinHeight=36,Background=Brushes.Transparent,Foreground=C("ink"),CaretBrush=C("ink"),BorderThickness=new Thickness(0),FontSize=15*scale,Padding=new Thickness(2,4,6,4),VerticalContentAlignment=VerticalAlignment.Center,FocusVisualStyle=null};
   AutomationProperties.SetName(box,T("Search settings","جست‌وجوی تنظیمات"));
-  input.Children.Add(box);Docked(layout,input,Dock.Top);hits=new StackPanel();layout.Children.Add(Scroll(hits));
+  input.Children.Add(box);
+  var field=new Border{Child=input,CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(2),BorderBrush=C("focus"),Background=Finish("field"),Margin=new Thickness(0,0,0,6)};
+  box.GotKeyboardFocus+=delegate{field.BorderBrush=C("focus");};
+  box.LostKeyboardFocus+=delegate{field.BorderBrush=C("controlEdge");};
+  Docked(layout,field,Dock.Top);hits=new StackPanel();layout.Children.Add(Scroll(hits));
   Layer(layout,580,true);searchBox=box;box.Focus();box.CaretIndex=box.Text.Length;
   box.TextChanged+=delegate{remembered=0;Send("search",box.Text);};
   Send("search",q);
@@ -77,7 +81,10 @@ public partial class View {
  void SelectHit(int i){
   if(results.Count==0)return;
   chosen=(i+results.Count)%results.Count;
-  for(int n=0;n<results.Count;n++)results[n].Background=n==chosen?C("selected"):Brushes.Transparent;
+  for(int n=0;n<results.Count;n++){
+   results[n].Background=n==chosen?Finish("lens"):Brushes.Transparent;
+   results[n].BorderBrush=n==chosen?Finish("rim"):Brushes.Transparent;
+  }
   results[chosen].BringIntoView();
  }
  void ShowHits(D response){

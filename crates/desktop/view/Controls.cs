@@ -41,7 +41,7 @@ public partial class View {
     void StyleField(Control c,D spec) {
         FieldName(c,S(spec,"label"),S(spec,"a"));
         c.Foreground=C("ink");
-        c.Background=C("field");
+        c.Background=Finish("field");
         c.BorderBrush=C("controlEdge");
         c.BorderThickness=new Thickness(1);
         c.MinHeight=32;
@@ -51,6 +51,8 @@ public partial class View {
         c.FocusVisualStyle=null;
         foreach(string role in new[]{"focus","accent","onAccent","accentHover","accentDown","ink","muted","hover","selected","controlEdge","overlay","pressed"})
             c.Resources["rd."+role]=C(role);
+        c.Resources["rd.handle"]=Finish("primary");
+        c.Resources["rd.shell"]=SystemParameters.HighContrast?C("controlEdge"):Finish("rim");
         if(S(spec,"disabled")=="True") { c.IsEnabled=false; c.Opacity=.6; }
     }
 
@@ -87,7 +89,7 @@ public partial class View {
             <ControlTemplate.Triggers>
               <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Track' Property='Background' Value='{DynamicResource rd.hover}'/></Trigger>
               <Trigger Property='IsChecked' Value='True'>
-                <Setter TargetName='Track' Property='Background' Value='{DynamicResource rd.accent}'/>
+                <Setter TargetName='Track' Property='Background' Value='{DynamicResource rd.handle}'/>
                 <Setter TargetName='Track' Property='BorderBrush' Value='{DynamicResource rd.accent}'/>
                 <Setter TargetName='Knob' Property='Fill' Value='{DynamicResource rd.onAccent}'/>
               </Trigger>
@@ -209,7 +211,10 @@ public partial class View {
               <Track.Thumb>
                 <Thumb Width='18' Height='18' Focusable='False'>
                   <Thumb.Template><ControlTemplate TargetType='Thumb'>
-                    <Ellipse x:Name='Handle' Fill='{DynamicResource rd.accent}'/>
+                    <Grid>
+                      <Ellipse x:Name='Handle' Fill='{DynamicResource rd.handle}' Stroke='{DynamicResource rd.shell}' StrokeThickness='1'/>
+                      <Ellipse Fill='{DynamicResource rd.onAccent}' Margin='5'/>
+                    </Grid>
                     <ControlTemplate.Triggers>
                       <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='Handle' Property='Fill' Value='{DynamicResource rd.accentHover}'/></Trigger>
                       <Trigger Property='IsDragging' Value='True'><Setter TargetName='Handle' Property='Fill' Value='{DynamicResource rd.accentDown}'/></Trigger>
@@ -275,6 +280,7 @@ public partial class View {
         };
         StyleField(box,spec);
         if(numeric){
+            System.Windows.Documents.Typography.SetNumeralAlignment(box,FontNumeralAlignment.Tabular);
             box.FlowDirection=FlowDirection.LeftToRight;
             box.TextAlignment=TextAlignment.Center;
         }
@@ -413,4 +419,3 @@ public partial class View {
     }
 }
 }
-

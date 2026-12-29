@@ -118,12 +118,31 @@ pub trait SettingsProvider {
     }
 }
 
+/// Editable numeric intervals, including both endpoints. New desktop controls use
+/// intentionally conservative ranges. A custom value outside them is rejected at
+/// read time to avoid overwriting a setting that we could not later restore.
+pub fn numeric_bounds(id: &str) -> Option<(u32, u32)> {
+    Some(match id {
+        "mouse.speed" => (1, 20),
+        "mouse.chars" => (0, u32::MAX),
+        "keyboard.delay" => (0, 3),
+        "keyboard.rate" => (0, 31),
+        "audio.volume" => (0, 100),
+        "mouse.hoverTime" => (10, 5000),
+        "mouse.hoverWidth" => (1, 128),
+        "mouse.hoverHeight" => (1, 128),
+        "accessibility.focusWidth" => (1, 20),
+        "accessibility.focusHeight" => (1, 20),
+        "accessibility.messageDuration" => (5, 300),
+        "effects.menuDelay" => (0, 5000),
+        "accessibility.caretWidth" => (1, 20),
+        _ => return None,
+    })
+}
+
 /// Portable volumes are integral percentages. Floating point scalars are confined to undo.
 pub fn validate(id: &str, value: &Value) -> Result<(), String> {
-    let number = |min, max| value.as_u64().is_some_and(|n| (min..=max).contains(&n));
     let good = match id {
-        "mouse.speed" => number(1, 20),
-        "mouse.chars" => number(0, u32::MAX as u64),
         "mouse.lines" => {
             value
                 .as_object()
@@ -139,11 +158,37 @@ pub fn validate(id: &str, value: &Value) -> Result<(), String> {
                     _ => false,
                 })
         }
-        "audio.volume" => number(0, 100),
-        "audio.mute" | "mouse.hideTyping" | "mouse.locate" | "keyboard.cues" => value.is_boolean(),
-        "keyboard.delay" => number(0, 3),
-        "keyboard.rate" => number(0, 31),
-        _ => return Err("2: Unknown setting.".into()),
+        "audio.mute"
+        | "mouse.hideTyping"
+        | "mouse.locate"
+        | "keyboard.cues"
+        | "mouse.snap"
+        | "mouse.clickLock"
+        | "mouse.shadow"
+        | "keyboard.preference"
+        | "accessibility.animations"
+        | "accessibility.showSounds"
+        | "effects.comboAnimation"
+        | "effects.smoothLists"
+        | "effects.menuAnimation"
+        | "effects.menuFade"
+        | "effects.selectionFade"
+        | "effects.tooltipAnimation"
+        | "effects.tooltipFade"
+        | "effects.dropShadow"
+        | "system.beep"
+        | "display.smoothing"
+        | "system.arrange"
+        | "system.dock"
+        | "system.dragRestore"
+        | "system.snapSize"
+        | "system.dragContent" => value.is_boolean(),
+        _ => {
+            let (lo, hi) = numeric_bounds(id).ok_or("2: Unknown setting.")?;
+            value
+                .as_u64()
+                .is_some_and(|n| (u64::from(lo)..=u64::from(hi)).contains(&n))
+        }
     };
     if good {
         Ok(())
@@ -276,6 +321,14 @@ mod tests {
     #[test]
     fn exact_domains_and_special_scroll_values() {
         for (id, lo, hi) in [
+            ("mouse.hoverTime", 10, 5000),
+            ("mouse.hoverWidth", 1, 128),
+            ("mouse.hoverHeight", 1, 128),
+            ("accessibility.focusWidth", 1, 20),
+            ("accessibility.focusHeight", 1, 20),
+            ("accessibility.messageDuration", 5, 300),
+            ("effects.menuDelay", 0, 5000),
+            ("accessibility.caretWidth", 1, 20),
             ("mouse.speed", 1, 20),
             ("keyboard.delay", 0, 3),
             ("keyboard.rate", 0, 31),
@@ -296,6 +349,27 @@ mod tests {
             }
         }
         for id in [
+            "mouse.snap",
+            "mouse.clickLock",
+            "mouse.shadow",
+            "keyboard.preference",
+            "accessibility.animations",
+            "accessibility.showSounds",
+            "effects.comboAnimation",
+            "effects.smoothLists",
+            "effects.menuAnimation",
+            "effects.menuFade",
+            "effects.selectionFade",
+            "effects.tooltipAnimation",
+            "effects.tooltipFade",
+            "effects.dropShadow",
+            "system.beep",
+            "display.smoothing",
+            "system.arrange",
+            "system.dock",
+            "system.dragRestore",
+            "system.snapSize",
+            "system.dragContent",
             "keyboard.cues",
             "mouse.locate",
             "mouse.hideTyping",

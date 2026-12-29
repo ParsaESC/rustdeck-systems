@@ -42,7 +42,7 @@ fn on(s: &str) -> bool {
 fn parse_setting(id: &str, s: &str) -> Option<Value> {
     let s = normalize(s);
     let value = match id {
-        "audio.mute" | "mouse.hideTyping" | "mouse.locate" | "keyboard.cues" => {
+        _ if matches!(s.as_str(), "true" | "false") => {
             json!(s.parse::<bool>().ok()?)
         }
         "mouse.lines" => json!({"mode":"lines","count":s.parse::<u32>().ok()?}),
@@ -399,13 +399,12 @@ impl App {
                     ))
                 }
             } else {
-                let range = match s.id.as_str() {
-                    "audio.volume" => "0–100%",
-                    "keyboard.rate" => "0–31",
-                    "mouse.speed" => "1–20",
-                    _ => "0–4294967295",
-                };
-                hint = format!("{hint} · {range}");
+                if let Some((min, max)) = domain::numeric_bounds(&s.id) {
+                    hint = format!(
+                        "{hint} · {min}–{max}{}",
+                        if s.id == "audio.volume" { "%" } else { "" }
+                    );
+                }
                 controls.push(input(
                     &action,
                     label,
@@ -848,6 +847,10 @@ mod tests {
     #[test]
     fn editor_numbers_cover_both_digit_sets_and_do_not_clamp() {
         assert_eq!(parse_setting("mouse.speed", "۱۲"), Some(json!(12)));
+        assert_eq!(parse_setting("effects.menuDelay", "۳۰۰"), Some(json!(300)));
+        assert_eq!(parse_setting("effects.menuDelay", "true"), None);
+        assert_eq!(parse_setting("mouse.snap", "false"), Some(json!(false)));
+        assert_eq!(parse_setting("mouse.snap", "1"), None);
         assert_eq!(parse_setting("audio.volume", "٣٢"), Some(json!(32)));
         assert_eq!(
             parse_setting("mouse.lines", "0"),
