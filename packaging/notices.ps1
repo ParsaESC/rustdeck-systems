@@ -2,7 +2,7 @@
 # Regenerate after dependency or attribution changes. Inspect new licensing terms before adding them.
 [CmdletBinding()]
 param(
-    [string] $Toolchain = 'stable-x86_64-pc-windows-gnu',
+    [string] $Toolchain = '1.100.1-x86_64-pc-windows-gnu',
     [switch] $Check
 )
 Set-StrictMode -Version Latest

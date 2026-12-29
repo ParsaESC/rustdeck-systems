@@ -9,7 +9,13 @@ Review Windows settings in English or Persian. Compare a draft with live values,
 
 ## Start here
 
-1. Download the **portable-x64** ZIP from Releases. Compare its SHA-256 with the published SHA256SUMS.txt. Extract the entire archive and open **rustdeck.exe** as a standard user.
+1. Download the **portable-x64** ZIP from Releases. The binaries are **unsigned** — there is no Authenticode certificate, so Windows SmartScreen may warn. What you can verify is provenance: tagged release ZIPs carry a GitHub build-provenance attestation tying them to this repository and workflow. With the [GitHub CLI](https://cli.github.com/):
+
+   ```powershell
+   gh attestation verify .\RustDeck-Systems-<version>-portable-x64.zip --repo justbehrad/rustdeck-systems
+   ```
+
+   Comparing the SHA-256 with the published SHA256SUMS.txt only catches a corrupted or truncated download; both files come from the same release, so it does not prove who built the ZIP. Extract the entire archive and open **rustdeck.exe** as a standard user.
 2. Open **Home → All controls** for the 39 direct settings or press **Ctrl+K** and search for a setting. Try **Pointer speed**. Adjust it, open **Review changes** and compare the values. **Discard** cancels the draft. **Apply** changes Windows.
 3. Save a profile, pin a control or review a previous run under **History**. A later external change can make a restore unsafe. Check the current value before proceeding.
 
@@ -67,8 +73,8 @@ Local data lives under `%LOCALAPPDATA%\ControlSurface\v1`. Back up this director
 Use Windows 11 x64, PowerShell 7, .NET Framework 4.8 with its built-in x64 C# compiler and WPF, rustup and x64 MinGW GNU windres on PATH. Local checks used Rust 1.100.1 and windres 2.36.1. The build script compiles the view DLL, embeds the manifest and icon and copies the fonts.
 
 ```powershell
-rustup toolchain install stable-x86_64-pc-windows-gnu --force-non-host --profile minimal --component rustfmt,clippy
-rustup override set stable-x86_64-pc-windows-gnu
+rustup toolchain install 1.100.1-x86_64-pc-windows-gnu --force-non-host --profile minimal --component rustfmt,clippy
+rustup override set 1.100.1-x86_64-pc-windows-gnu
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
@@ -78,7 +84,7 @@ cargo build --workspace --release --locked
 ./target/release/rustdeck.exe
 ```
 
-See [engineering decisions](docs/decisions.md) and [the add-on guide](docs/addon.md) for the architecture, separate RustyFiles theme and isolated store testing. Tagged builds publish the three ZIPs and checksums from GitHub Actions. A release does not confer store approval.
+`package.ps1` stamps each build with the commit and binary hashes; `-SkipBuild` refuses to package binaries whose stamp does not match the current clean HEAD, so run it once without `-SkipBuild` after changing code. See [engineering decisions](docs/decisions.md) and [the add-on guide](docs/addon.md) for the architecture, separate RustyFiles theme and isolated store testing. Tagged builds publish the three ZIPs and checksums from GitHub Actions, with a build-provenance attestation for each ZIP; the binaries remain unsigned. A release does not confer store approval.
 
 ## License
 

@@ -1,0 +1,8 @@
+# Pinned to the version the README and QA notes record for local checks.
+# The Windows GNU host build installs 1.100.1-x86_64-pc-windows-gnu
+# explicitly (see README); this file keeps plain cargo invocations on the
+# same release instead of floating stable.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

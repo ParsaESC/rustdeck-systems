@@ -12,19 +12,21 @@ permissions:
 
 jobs:
   verify:
-    runs-on: windows-latest
+    # Pinned image: windows-latest floats and can change the preinstalled
+    # MinGW/.NET layout this job depends on without a code change.
+    runs-on: windows-2022
     defaults:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Load Windows GNU tools
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --force-non-host --profile minimal --component rustfmt,clippy
+          rustup toolchain install 1.100.1-x86_64-pc-windows-gnu --force-non-host --profile minimal --component rustfmt,clippy
           if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed.' }
-          rustup override set stable-x86_64-pc-windows-gnu
+          rustup override set 1.100.1-x86_64-pc-windows-gnu
           if ($LASTEXITCODE -ne 0) { throw 'Rust selection failed.' }
           if (Test-Path 'C:\mingw64\bin\windres.exe') {
             'C:\mingw64\bin' | Out-File -FilePath $env:GITHUB_PATH -Append
@@ -46,32 +48,48 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: ./packaging/package.ps1
+      - name: Read package version
+        id: version
+        run: |
+          $metadata = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq rustdeck).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version.' }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Test console from an extracted package
         run: |
-          $zip = Get-Item 'dist/*-portable-x64.zip'
+          $zip = Get-Item "dist/RustDeck-Systems-${{ steps.version.outputs.version }}-portable-x64.zip"
           $testDir = Join-Path $env:RUNNER_TEMP 'RustDeck Systems'
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $testDir
           $hits = & (Join-Path $testDir 'rustdeck.com') search 'mouse speed' --json | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $hits[0].id -ne 'mouse.speed') { throw 'Catalog smoke test failed.' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rustdeck-windows-x64
           path: |
-            dist/*.zip
+            dist/rustdeck-${{ steps.version.outputs.version }}-x64.zip
+            dist/RustDeck-Systems-${{ steps.version.outputs.version }}-portable-x64.zip
+            dist/RustDeck-Theme-${{ steps.version.outputs.version }}.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: verify
-    runs-on: windows-latest
+    runs-on: windows-2022
     permissions:
       contents: write
+      # Only this job may mint the OIDC token used for build provenance.
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: rustdeck-windows-x64
           path: dist
+      - name: Attest build provenance for the release ZIPs
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: 'dist/*.zip'
       - name: Attach verified packages to the version tag
         shell: pwsh
         env:
@@ -80,6 +98,15 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Expected a semantic version tag.' }
           $version = $Matches[1]
-          if (-not (Test-Path -LiteralPath "dist/rustdeck-$version-x64.zip")) { throw 'Tag and Cargo versions differ.' }
-          $assets = (Get-ChildItem -LiteralPath dist -File).FullName
+          $names = @(
+            "rustdeck-$version-x64.zip",
+            "RustDeck-Systems-$version-portable-x64.zip",
+            "RustDeck-Theme-$version.zip",
+            'SHA256SUMS.txt'
+          )
+          $assets = foreach ($name in $names) {
+            $path = Join-Path dist $name
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing release asset $name. Tag and Cargo versions may differ." }
+            (Get-Item -LiteralPath $path).FullName
+          }
           gh release create $tag --repo $env:GITHUB_REPOSITORY --verify-tag --title "RustDeck Systems $tag" --generate-notes @assets

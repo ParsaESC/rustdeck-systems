@@ -13,7 +13,7 @@ Use PowerShell 7 from the repository root on Windows 11 x64. Build once using th
 
 The second command verifies both local manifests, archive sizes, SHA-256 values, ZIP layouts and each member against the local build and assets. It unpacks only the RustDeck add-on under a random temporary root, supplies a solid dark appearance and starts the program twice. One run receives the host's theme and language arguments. The second uses the directly launched executable and the relative appearance path. Both checks require a responsive RustDeck window, a disposable data file and a clean exit. The script also checks that `--uninstall` exits, then removes its own temporary directory. It never requests Apply or runs any online tests.
 
-The local catalogs contain absolute paths. Regenerate them with `./packaging/package.ps1 -SkipBuild` after moving a build. The add-on ZIP contains `rustdeck.exe` and its runtime files at the archive root. The theme ZIP has a top-level `theme.toml`. Neither requires administrative installation.
+The local catalogs contain absolute paths. Regenerate them with `./packaging/package.ps1 -SkipBuild` after moving a build; `-SkipBuild` only accepts binaries whose build stamp matches the current clean commit, so rebuild without it after changing code. The add-on ZIP contains `rustdeck.exe` and its runtime files at the archive root. The theme ZIP has a top-level `theme.toml`. Neither requires administrative installation.
 
 ## Open an isolated store
 
