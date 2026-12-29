@@ -318,6 +318,11 @@ public partial class View {
             TextAlignment=numeric?TextAlignment.Center:TextAlignment.Left
         };
         StyleField(box,spec);
+        // The text box and its slider are separate focus targets sharing
+        // one action; register each under its own instance key so focus
+        // returns to the one that had it, not to the wrapper's first child.
+        RegisterFocus(box,rowId+"|"+action+"|text");
+        if(slider!=null) RegisterFocus(slider,rowId+"|"+action+"|range");
         if(numeric){
             System.Windows.Documents.Typography.SetNumeralAlignment(box,FontNumeralAlignment.Tabular);
             box.FlowDirection=FlowDirection.LeftToRight;
@@ -467,10 +472,10 @@ public partial class View {
             case "number": result=InputField(spec,rowId,true,null,false);break;
             case "input": result=InputField(spec,rowId,false,null,false);break;
             case "test": result=InputField(spec,rowId,false,null,true);break;
-            case "choice": result=ChoiceField(spec);break;
-            case "switch": result=ToggleField(spec,false);break;
-            case "check": result=ToggleField(spec,true);break;
-            default:result=ButtonFor(spec);break;
+            case "choice": result=ChoiceField(spec);RegisterFocus(result,rowId+"|"+S(spec,"a"));break;
+            case "switch": result=ToggleField(spec,false);RegisterFocus(result,rowId+"|"+S(spec,"a"));break;
+            case "check": result=ToggleField(spec,true);RegisterFocus(result,rowId+"|"+S(spec,"a"));break;
+            default:result=ButtonFor(spec,rowId);break;
         }
         RegisterMutating(result,S(spec,"a"));
         return result;

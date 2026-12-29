@@ -13,23 +13,30 @@ pub struct Internet {
     fail: Option<String>,
     selected: String,
 }
+/// Keep the current selection while its adapter still exists. A removed
+/// adapter (or no selection yet) falls back to the profile adapter, then an
+/// up adapter, then the first; an empty list clears the selection.
+fn repair_selection(selected: &str, adapters: &[Value], profile: &Value) -> String {
+    if !selected.is_empty() && adapters.iter().any(|a| a["id"] == selected) {
+        return selected.into();
+    }
+    let usable = |a: &Value| a["id"].as_str().is_some_and(|id| !id.is_empty());
+    adapters
+        .iter()
+        .find(|a| usable(a) && a["id"] == profile["id"])
+        .or_else(|| adapters.iter().find(|a| usable(a) && a["up"] == true))
+        .or_else(|| adapters.iter().find(|a| usable(a)))
+        .and_then(|a| a["id"].as_str())
+        .unwrap_or_default()
+        .into()
+}
 impl Internet {
     pub fn reload(&mut self) {
         self.profile = network::profile().unwrap_or_default();
         let adapters = network::adapters();
         self.fail = adapters.as_ref().err().cloned();
         self.adapters = adapters.unwrap_or_default();
-        if self.selected.is_empty() {
-            self.selected = self
-                .adapters
-                .iter()
-                .find(|a| a["id"] == self.profile["id"])
-                .or_else(|| self.adapters.iter().find(|a| a["up"] == true))
-                .or(self.adapters.first())
-                .and_then(|a| a["id"].as_str())
-                .unwrap_or_default()
-                .into();
-        }
+        self.selected = repair_selection(&self.selected, &self.adapters, &self.profile);
     }
 }
 const TABS: [(&str, &str, &str); 7] = [
@@ -699,6 +706,31 @@ mod tests {
         let rows = local_checks(&a, &t);
         assert!(rows[1]["sub"].as_str().unwrap().contains("beyond"));
         assert!(rows[4]["sub"].as_str().unwrap().contains("Errors recorded"));
+    }
+    #[test]
+    fn removed_adapter_selection_is_repaired_on_reload() {
+        let adapters = vec![
+            json!({"id":"down","up":false}),
+            json!({"id":"wifi","up":true}),
+            json!({"id":"eth","up":true}),
+        ];
+        let profile = json!({"id":"eth"});
+        // A still-present selection is kept, even when it is not preferred.
+        assert_eq!(repair_selection("down", &adapters, &profile), "down");
+        // A removed adapter re-selects the profile adapter, not a stale id.
+        assert_eq!(repair_selection("usb-gone", &adapters, &profile), "eth");
+        // Without a profile match, the first up adapter wins over the first.
+        assert_eq!(
+            repair_selection("usb-gone", &adapters, &json!({"id":"usb-gone"})),
+            "wifi"
+        );
+        // With nothing up, the first adapter is selected.
+        let down = vec![json!({"id":"a","up":false}), json!({"id":"b","up":false})];
+        assert_eq!(repair_selection("gone", &down, &Value::Null), "a");
+        // An empty list clears the selection instead of keeping a stale id.
+        assert_eq!(repair_selection("wifi", &[], &profile), "");
+        // Initial selection follows the same preference order.
+        assert_eq!(repair_selection("", &adapters, &profile), "eth");
     }
     #[test]
     fn distinguishes_link_rate_from_bytes() {

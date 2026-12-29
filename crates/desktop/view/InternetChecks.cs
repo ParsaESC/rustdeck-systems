@@ -155,6 +155,7 @@ public partial class View {
         spec["primary"] = primary;
         var b = ButtonFor(spec);
         AutomationProperties.SetAutomationId(b, "network.check." + key);
+        RegisterFocus(b, "network.check." + key);
         b.Click += delegate { action(); };
         return b;
     }

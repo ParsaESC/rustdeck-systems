@@ -228,6 +228,7 @@ public partial class View {
  TextBox PlannerField(string key,string name,string value){
   var box=new TextBox{Width=154,MaxLength=14,Padding=new Thickness(9,4,9,4),Margin=new Thickness(1,6,12,8),Text=FieldDigits(value),FlowDirection=FlowDirection.LeftToRight,VerticalContentAlignment=VerticalAlignment.Center};
   StyleField(box,Spec("network.plan."+key,name));
+  RegisterFocus(box,"network.plan."+key);
   box.CaretBrush=C("ink");box.SelectionBrush=C("accent");
   box.Template=FieldTemplate("plannerNumber","TextBox",@"
    <Grid><Border x:Name='Ring' BorderThickness='2' Margin='-4' CornerRadius='10'/>

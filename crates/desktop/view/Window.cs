@@ -34,6 +34,9 @@ public partial class View {
  string reload="refresh",error="",previousPage="",lastStyle="";
  int sent,seen,busyMutating;
  bool closePending;
+ bool renderDeferred;
+ string deferredPage="";
+ bool deferredReview;
  DispatcherTimer delayedRead;
  bool osFa=CultureInfo.CurrentUICulture.TwoLetterISOLanguageName=="fa";
  string T(string en,string ir){return fa?ir:en;}
@@ -217,6 +220,20 @@ public partial class View {
   if(!closePending||quitting||applying||busyMutating>0||sent>seen||overlay!=null)return;
   closePending=false;Close();
  }
+ // A look/power response is background news (host theme, battery). It must
+ // not dismiss a local dialog the user is still deciding on, so while an
+ // overlay is open its render is deferred; the response itself is kept in
+ // data and rendered once the overlay closes. The page/review state the
+ // deferred render compares against is the one still on screen.
+ void DeferRender(){
+  if(renderDeferred)return;
+  renderDeferred=true;deferredPage=previousPage;deferredReview=inspector!=null;
+ }
+ void FlushDeferredRender(){
+  if(!renderDeferred||quitting||applying||waiting||overlay!=null||frame==null)return;
+  renderDeferred=false;
+  Render(deferredPage,deferredReview);
+ }
  // Returns false when the action was not queued (locked while waiting,
  // blocked by an invalid field, applying or quitting) so callers that
  // already changed their own visual state can revert or keep the edit.
@@ -257,15 +274,16 @@ public partial class View {
     if(!result.ContainsKey("page")){
      if(!started){delayedRead.Stop();root.Background=Brushes.White;root.Children.Clear();root.Children.Add(new TextBlock{Text=error,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(32)});}
      else Alert(error);
-     RefreshLock();CheckClosePending();return;
+     RefreshLock();FlushDeferredRender();CheckClosePending();return;
     }
     started=true;
-    if(transient&&(Keyboard.FocusedElement is TextBox||overlay!=null)&&action!="look"&&action!="power"){RefreshLock();CheckClosePending();return;}
+    if(transient&&(Keyboard.FocusedElement is TextBox||overlay!=null)&&action!="look"&&action!="power"){RefreshLock();FlushDeferredRender();CheckClosePending();return;}
     if(!transient&&result.ContainsKey("error")&&Obj(result,"modal")==null)Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(()=>Alert(error)));
     string oldPage=S(data,"page");bool oldReview=B(data,"review");
     data=result;
-    if(!waiting||action=="apply"||action=="start")Render(oldPage,oldReview);
-    RefreshLock();CheckClosePending();
+    if((action=="look"||action=="power")&&overlay!=null)DeferRender();
+    else if(!waiting||action=="apply"||action=="start")Render(oldPage,oldReview);
+    RefreshLock();FlushDeferredRender();CheckClosePending();
    }));
   });
   return true;

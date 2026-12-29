@@ -278,12 +278,11 @@ fn execute(
     let retention = engine.retention()?;
     let preview = review.preview(retention, &outputs);
     if !mode.apply || review.changes.is_empty() {
-        let conflict = review.changes.is_empty() && !review.skipped.is_empty();
         show(
             as_json,
             json!({"dryRun":!mode.apply,"applied":false,"review":preview}),
         )?;
-        return Ok(if conflict { 4 } else { 0 });
+        return Ok(skipped_exit_code(&review.skipped));
     }
     let mut warnings = Vec::new();
     if review.mapping {
@@ -306,17 +305,31 @@ fn execute(
         review.undo,
         !warnings.is_empty(),
     )?;
-    let code = match run.status.as_str() {
-        "verified" => 0,
-        "partial" | "uncertain" => 5,
-        _ => run
-            .items
-            .iter()
-            .find_map(|i| i.error.as_deref())
-            .map_or(1, error_code),
-    };
+    let code = applied_exit_code(
+        &run.status,
+        run.items.iter().find_map(|i| i.error.as_deref()),
+        &review.skipped,
+    );
     show(as_json, json!({"run":run,"skipped":review.skipped}))?;
     Ok(code)
+}
+
+/// Exit codes: 0 only when nothing was skipped. A review that skipped items
+/// (for example a partial undo) is a conflict to resolve, code 4, whether or
+/// not other changes were reviewable. After applying, skipped items mean the
+/// requested work only partly happened, so a verified run still exits 5,
+/// like a partial or uncertain run. Other failures keep the code prefixed
+/// to their error (2 usage, 3 unavailable, 4 conflict, 5 partial write).
+fn skipped_exit_code(skipped: &[String]) -> i32 {
+    if skipped.is_empty() { 0 } else { 4 }
+}
+
+fn applied_exit_code(status: &str, error: Option<&str>, skipped: &[String]) -> i32 {
+    match status {
+        "verified" if skipped.is_empty() => 0,
+        "verified" | "partial" | "uncertain" => 5,
+        _ => error.map_or(1, error_code),
+    }
 }
 
 fn error_code(err: &str) -> i32 {
@@ -332,7 +345,36 @@ const TEMPLATES: [(&str, &str); 3] = [
     ("Daily work", "کار روزانه"),
 ];
 
-fn template(name: &str, p: &mut WindowsProvider) -> Result<Profile> {
+/// Snapshot every directly editable setting for the "Daily work" template.
+/// Settings that cannot be read are reported in the skipped list, in the
+/// same "id: reason" shape as undo, instead of being silently dropped, so
+/// the resulting profile is never silently incomplete.
+fn daily_work(
+    provider: &mut dyn SettingsProvider,
+    devices: Result<Vec<Output>>,
+) -> (Vec<Setting>, Vec<String>) {
+    let mut rows = Vec::new();
+    let mut skipped = Vec::new();
+    for e in catalog::entries().iter().filter(|e| e.kind == "direct") {
+        let resolved = match &devices {
+            Err(err) if e.id.starts_with("audio.") => Err(err.clone()),
+            Ok(devices) => target(e.id, None, devices),
+            Err(_) => target(e.id, None, &[]),
+        };
+        match resolved.and_then(|t| provider.read(e.id, &t).map(|v| (t, v))) {
+            Ok((target, value)) => rows.push(Setting {
+                id: e.id.into(),
+                target,
+                value: value.value,
+            }),
+            Err(err) => skipped.push(format!("{}: {err}", e.id)),
+        }
+    }
+    (rows, skipped)
+}
+
+/// Returns the profile plus any settings skipped while building it.
+fn template(name: &str, p: &mut WindowsProvider) -> Result<(Profile, Vec<String>)> {
     let key = domain::normalize(name);
     let Some(index) = TEMPLATES
         .iter()
@@ -350,37 +392,34 @@ fn template(name: &str, p: &mut WindowsProvider) -> Result<Profile> {
         .into(),
         value,
     };
-    let settings = match index {
-        0 => vec![
-            entry("audio.volume", json!(32)),
-            entry("mouse.speed", json!(7)),
-            entry("mouse.lines", json!({"mode":"lines","count":2})),
-        ],
-        1 => vec![
-            entry("audio.mute", json!(true)),
-            entry("mouse.lines", json!({"mode":"lines","count":6})),
-        ],
+    let (settings, skipped) = match index {
+        0 => (
+            vec![
+                entry("audio.volume", json!(32)),
+                entry("mouse.speed", json!(7)),
+                entry("mouse.lines", json!({"mode":"lines","count":2})),
+            ],
+            Vec::new(),
+        ),
+        1 => (
+            vec![
+                entry("audio.mute", json!(true)),
+                entry("mouse.lines", json!({"mode":"lines","count":6})),
+            ],
+            Vec::new(),
+        ),
         _ => {
-            let mut rows = Vec::new();
-            let devices = p.outputs().unwrap_or_default();
-            for e in catalog::entries().iter().filter(|e| e.kind == "direct") {
-                if let Ok(t) = target(e.id, None, &devices)
-                    && let Ok(v) = p.read(e.id, &t)
-                {
-                    rows.push(Setting {
-                        id: e.id.into(),
-                        target: t,
-                        value: v.value,
-                    })
-                }
-            }
-            rows
+            let devices = p.outputs();
+            daily_work(p, devices)
         }
     };
-    Ok(Profile {
-        name: name.to_owned(),
-        settings,
-    })
+    Ok((
+        Profile {
+            name: name.to_owned(),
+            settings,
+        },
+        skipped,
+    ))
 }
 
 fn dispatch(
@@ -516,12 +555,12 @@ fn dispatch(
         } => {
             let mut p = WindowsProvider::new()?;
             let mut engine = Engine::open()?;
-            let mut profile = match engine
+            let (mut profile, skipped) = match engine
                 .profiles()?
                 .into_iter()
                 .find(|p| domain::normalize(&p.name) == domain::normalize(&name))
             {
-                Some(saved) => saved,
+                Some(saved) => (saved, Vec::new()),
                 None => template(&name, &mut p)?,
             };
             let devices = if profile.settings.iter().any(|s| s.id.starts_with("audio.")) {
@@ -530,7 +569,15 @@ fn dispatch(
                 Vec::new()
             };
             let mapped = resolve(&mut profile.settings, &devices, &mappings)?;
-            let mut review = Review::new(drafts(&mut p, profile.settings)?);
+            // A template that could read nothing still reports its skipped
+            // settings through the review instead of a bare empty-profile error.
+            let changes = if profile.settings.is_empty() && !skipped.is_empty() {
+                Vec::new()
+            } else {
+                drafts(&mut p, profile.settings)?
+            };
+            let mut review = Review::new(changes);
+            review.skipped = skipped;
             review.profile = Some(&profile.name);
             review.mapping = mapped
                 && review
@@ -676,6 +723,85 @@ mod tests {
         assert!(resolve(&mut settings, &outputs[1..], &[]).is_err());
         assert_eq!(target("audio.volume", None, &outputs).unwrap(), "B");
         assert!(target("audio.volume", None, &[]).is_err());
+    }
+    #[test]
+    fn partial_undo_exits_nonzero() {
+        let skipped = vec!["mouse.speed: Changed later. Kept 12.".to_owned()];
+        // Dry run / review: skipped items are a conflict even when other
+        // changes are still reviewable.
+        assert_eq!(skipped_exit_code(&[]), 0);
+        assert_eq!(skipped_exit_code(&skipped), 4);
+        // Apply: a verified run that skipped requested items is partial.
+        assert_eq!(applied_exit_code("verified", None, &[]), 0);
+        assert_eq!(applied_exit_code("verified", None, &skipped), 5);
+        assert_eq!(applied_exit_code("partial", None, &[]), 5);
+        assert_eq!(applied_exit_code("uncertain", None, &skipped), 5);
+        assert_eq!(applied_exit_code("failed", Some("3: Gone."), &skipped), 3);
+        assert_eq!(applied_exit_code("failed", None, &skipped), 1);
+    }
+    struct FakeProvider {
+        unreadable: &'static str,
+    }
+    impl SettingsProvider for FakeProvider {
+        fn read(&mut self, id: &str, target: &str) -> Result<domain::ObservedValue> {
+            if id == self.unreadable {
+                return Err("3: Cannot read this setting.".into());
+            }
+            Ok(domain::ObservedValue {
+                id: id.into(),
+                target: target.into(),
+                value: json!(true),
+                raw: json!(true),
+                time: 0,
+            })
+        }
+        fn write(&mut self, _id: &str, _target: &str, _value: &Value) -> Result<()> {
+            Err("3: Read-only test provider.".into())
+        }
+    }
+    #[test]
+    fn daily_work_reports_unread_settings_instead_of_dropping_them() {
+        let direct = catalog::entries()
+            .iter()
+            .filter(|e| e.kind == "direct")
+            .count();
+        let outputs = vec![Output {
+            id: "A".into(),
+            name: "Speakers".into(),
+            default: true,
+        }];
+        let (rows, skipped) = daily_work(
+            &mut FakeProvider {
+                unreadable: "mouse.speed",
+            },
+            Ok(outputs),
+        );
+        assert_eq!(skipped, ["mouse.speed: 3: Cannot read this setting."]);
+        assert_eq!(rows.len() + skipped.len(), direct);
+        assert!(rows.iter().all(|s| s.id != "mouse.speed"));
+        assert!(
+            rows.iter()
+                .filter(|s| s.id.starts_with("audio."))
+                .all(|s| s.target == "A")
+        );
+        // An outputs failure is reported per audio setting, not swallowed,
+        // while non-audio settings are still collected.
+        let (rows, skipped) = daily_work(
+            &mut FakeProvider { unreadable: "" },
+            Err("3: Audio unavailable.".into()),
+        );
+        let audio = catalog::entries()
+            .iter()
+            .filter(|e| e.kind == "direct" && e.id.starts_with("audio."))
+            .count();
+        assert_eq!(skipped.len(), audio);
+        assert!(
+            skipped
+                .iter()
+                .all(|s| s.ends_with(": 3: Audio unavailable."))
+        );
+        assert_eq!(rows.len() + skipped.len(), direct);
+        assert!(rows.iter().all(|s| !s.id.starts_with("audio.")));
     }
     #[test]
     fn reject_unregistered_routes() {

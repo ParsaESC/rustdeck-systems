@@ -13,7 +13,22 @@ namespace RustDeck {
 public partial class View {
  Dictionary<string,double> offsets=new Dictionary<string,double>();
  Dictionary<string,FrameworkElement> anchors=new Dictionary<string,FrameworkElement>();
+ // Focus restoration registry. The key identifies one control instance,
+ // not just its action: callers pass a base key carrying the row identity
+ // where there is one, and duplicates of the same base key get an instance
+ // ordinal in construction order. Construction order repeats on every
+ // render of the same page, so the same control gets the same key again,
+ // while another control that merely shares the action never overwrites
+ // it. Tag and AutomationId still carry the plain action string.
  Dictionary<string,FrameworkElement> tags=new Dictionary<string,FrameworkElement>();
+ Dictionary<FrameworkElement,string> focusKeys=new Dictionary<FrameworkElement,string>();
+ Dictionary<string,int> focusCounts=new Dictionary<string,int>();
+ void RegisterFocus(FrameworkElement el,string baseKey){
+  if(el==null||baseKey==null||baseKey=="")return;
+  int n;focusCounts.TryGetValue(baseKey,out n);focusCounts[baseKey]=n+1;
+  string key=n==0?baseKey:baseKey+"#"+n;
+  tags[key]=el;focusKeys[el]=key;
+ }
  List<FrameworkElement> regions=new List<FrameworkElement>();
  // Controls whose action mutates something. While a request is waiting they
  // are disabled (and Send drops the action) so a second click cannot queue
@@ -78,7 +93,7 @@ public partial class View {
   }
   return viewer;
  }
- Button ButtonFor(D spec){
+ Button ButtonFor(D spec,string context=""){
   string label=S(spec,"label"),g=S(spec,"icon"),a=S(spec,"a");
   bool primary=B(spec,"primary"),ghost=g!=""||B(spec,"external")||B(spec,"ghost");
   var b=new Button{MinWidth=32,MinHeight=32,Margin=new Thickness(2),VerticalContentAlignment=VerticalAlignment.Center,HorizontalContentAlignment=HorizontalAlignment.Center,
@@ -105,7 +120,8 @@ public partial class View {
    var row=new StackPanel{Orientation=Orientation.Horizontal};
    row.Children.Add(Txt(label,12,"muted"));var glyph=Glyph("\uE8A7",15);glyph.Margin=new Thickness(10,0,0,0);row.Children.Add(glyph);b.Content=row;
   }else b.Content=Txt(label,14,primary?"onAccent":"ink",primary);
-  AutomationProperties.SetName(b,label);AutomationProperties.SetAutomationId(b,a);if(a!="")tags[a]=b;
+  AutomationProperties.SetName(b,label);AutomationProperties.SetAutomationId(b,a);
+  RegisterFocus(b,(context!=""?context+"|":"")+(a!=""?a:spec.ContainsKey("copy")?"copy":""));
   RegisterMutating(b,a);
   b.Click+=delegate{Click(spec,S(spec,"v"));};
   return b;
@@ -184,10 +200,9 @@ public partial class View {
   var tools=new WrapPanel{VerticalAlignment=VerticalAlignment.Center,HorizontalAlignment=HorizontalAlignment.Right};
   foreach(D spec in A(item,"buttons")){
    var f=Field(spec,id);if(tools.Children.Count>0&&S(spec,"type")!="")f.Margin=new Thickness(6,0,0,0);tools.Children.Add(f);
-   if(S(spec,"a")!="")tags[S(spec,"a")]=f;
   }
   if(Obj(item,"pin")!=null){
-   D pin=Obj(item,"pin");var b=ButtonFor(pin);b.Opacity=SystemParameters.HighContrast?1:.75;tools.Children.Add(b);
+   D pin=Obj(item,"pin");var b=ButtonFor(pin,id);b.Opacity=SystemParameters.HighContrast?1:.75;tools.Children.Add(b);
    var m=new ContextMenu();var mi=new MenuItem{Header=S(pin,"label")};mi.Click+=delegate{Click(pin);};m.Items.Add(mi);outer.ContextMenu=m;
   }
   Put(grid,tools,1);
@@ -248,7 +263,7 @@ public partial class View {
    var labels=new StackPanel{VerticalAlignment=VerticalAlignment.Top};
    labels.Children.Add(head);
    var desc=Txt(S(item,"sub"),12,"muted");desc.Margin=new Thickness(0,4,0,0);labels.Children.Add(desc);
-   var command=ButtonFor((D)A(item,"buttons")[0]);
+   var command=ButtonFor((D)A(item,"buttons")[0],id);
    actions.Add(command);Docked(body,command,Dock.Right);body.Children.Add(labels);
    var cell=new Border{Child=body,MinHeight=64,BorderBrush=C("line")};
    cells.Add(cell);anchors[id]=cell;AutomationProperties.SetAutomationId(cell,id);

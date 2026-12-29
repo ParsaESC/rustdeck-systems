@@ -77,6 +77,21 @@ pub(crate) fn parse_gen_index(arg: &str, generation: u64) -> Option<usize> {
     index.parse().ok()
 }
 
+/// Keep the current output while it still exists. A removed output (or no
+/// selection yet) falls back to the default output, then the first; an empty
+/// list clears the selection.
+fn repair_output_target(target: &str, outputs: &[Output]) -> String {
+    if !target.is_empty() && outputs.iter().any(|o| o.id == target) {
+        return target.into();
+    }
+    outputs
+        .iter()
+        .find(|o| o.default && !o.id.is_empty())
+        .or_else(|| outputs.iter().find(|o| !o.id.is_empty()))
+        .map(|o| o.id.clone())
+        .unwrap_or_default()
+}
+
 /// Join a success notice with a refresh warning without hiding either.
 fn with_warning(notice: &str, warning: &str) -> String {
     if notice.is_empty() {
@@ -225,6 +240,9 @@ impl App {
             .to_owned()
     }
     pub fn output_name(&self, id: &str) -> String {
+        if id.is_empty() {
+            return self.t("No active output", "خروجی فعال نیست");
+        }
         if id == "user" {
             return self.t("Current user", "کاربر فعلی");
         }
@@ -251,11 +269,7 @@ impl App {
         let result = self.provider.outputs();
         let why = result.as_ref().err().cloned();
         self.outputs = result.unwrap_or_default();
-        if self.target.is_empty()
-            && let Some(o) = self.outputs.iter().find(|o| o.default)
-        {
-            self.target = o.id.clone();
-        }
+        self.target = repair_output_target(&self.target, &self.outputs);
         for id in ["audio.volume", "audio.mute"] {
             let v = if self.target.is_empty() {
                 Err(why
@@ -889,6 +903,26 @@ mod tests {
         for arg in ["0", "", "x:0", "7:x", "7:", ":0", "7:0:1", "-1:0"] {
             assert_eq!(parse_gen_index(arg, 7), None, "{arg}");
         }
+    }
+    #[test]
+    fn removed_output_selection_is_repaired_on_reload() {
+        let output = |id: &str, default: bool| Output {
+            id: id.into(),
+            name: id.into(),
+            default,
+        };
+        let outputs = vec![output("speakers", false), output("headphones", true)];
+        // A still-present selection is kept, even when it is not the default.
+        assert_eq!(repair_output_target("speakers", &outputs), "speakers");
+        // A removed output re-selects the default, not a stale id.
+        assert_eq!(repair_output_target("usb-gone", &outputs), "headphones");
+        // Without a default, the first output is selected.
+        let no_default = vec![output("a", false), output("b", false)];
+        assert_eq!(repair_output_target("gone", &no_default), "a");
+        // An empty list clears the selection instead of keeping a stale id.
+        assert_eq!(repair_output_target("speakers", &[]), "");
+        // Initial selection picks the default.
+        assert_eq!(repair_output_target("", &outputs), "headphones");
     }
     #[test]
     fn refresh_warning_keeps_the_success_notice() {

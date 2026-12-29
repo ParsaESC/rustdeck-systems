@@ -29,12 +29,22 @@ public partial class View {
   double sy=sideScroll==null?0:sideScroll.VerticalOffset,ry=reviewScroll==null?0:reviewScroll.VerticalOffset;
   if(mainScroll!=null)offsets[previousPage]=mainScroll.VerticalOffset;
   var current=Keyboard.FocusedElement as FrameworkElement;
-  string restore=current==null?"":current.Tag as string;
+  // Restore by instance key, not action. While a local dialog is open the
+  // control focus should return to is the one that opened it, so its key
+  // wins over the dialog button that happens to be focused now.
+  string restore=null;
+  if(overlay!=null&&origin is FrameworkElement)focusKeys.TryGetValue((FrameworkElement)origin,out restore);
+  if(restore==null&&current!=null)focusKeys.TryGetValue(current,out restore);
+  string fallbackFocus=pendingFocusKey;pendingFocusKey=null;
   string savedQuery=searchBox==null?null:searchBox.Text;
   D modal=Obj(data,"modal");
+  // This render uses the latest response, so it supersedes any look/power
+  // render deferred while a dialog was open. Clear before Dismiss so the
+  // dismissal does not schedule that stale render again.
+  renderDeferred=false;
   if(overlay!=null)Dismiss(false);
   finishes.Clear();StyleView();
-  tags.Clear();anchors.Clear();regions.Clear();submit=null;reviewScroll=null;
+  tags.Clear();focusKeys.Clear();focusCounts.Clear();anchors.Clear();regions.Clear();submit=null;reviewScroll=null;
   mutatingControls.Clear();lockedState.Clear();visibleFields.Clear();
   // Unfinished edits survive a background refresh of the same page, but
   // row ids are reused between pages/items, so leaving the page drops
@@ -110,6 +120,7 @@ public partial class View {
    if(anchors.ContainsKey(focus)){
     var el=anchors[focus];el.BringIntoView();FocusControl(el);
    }else if(restore!=null&&tags.ContainsKey(restore)&&oldPage==page)FocusControl(tags[restore]);
+   else if(fallbackFocus!=null&&tags.ContainsKey(fallbackFocus)&&oldPage==page)FocusControl(tags[fallbackFocus]);
    else if(oldReview&&inspector==null)FocusControl(act);
   }));
  }

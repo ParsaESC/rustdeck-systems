@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Automation;
+using System.Windows.Threading;
 using D=System.Collections.Generic.Dictionary<string,object>;
 namespace RustDeck {
 public partial class View {
@@ -18,12 +19,22 @@ public partial class View {
  int chosen,remembered;
  string lastQuery,SearchedText;
  IInputElement origin;
+ // Instance key of the control that opened the last dismissed layer. A
+ // dialog button's own key cannot match a page control after the action it
+ // sent renders, so Render falls back to this key for focus restoration.
+ string pendingFocusKey;
  void Dismiss(bool focus=true){
   if(overlay==null)return;
+  if(origin is FrameworkElement){string key;if(focusKeys.TryGetValue((FrameworkElement)origin,out key))pendingFocusKey=key;}
   root.Children.Remove(overlay);overlay=null;frame.IsEnabled=true;searchBox=null;results.Clear();searchSeq++;
   if(focus&&origin!=null)Keyboard.Focus(origin);origin=null;
   // A close deferred while busy may have been waiting only on this layer.
   if(focus)CheckClosePending();
+  // A look/power render deferred behind this layer can run now. It is
+  // queued rather than run inline so a replacement layer (search, another
+  // dialog) or the action this dismissal is about to send wins first;
+  // FlushDeferredRender rechecks overlay/waiting when it runs.
+  if(renderDeferred)Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(FlushDeferredRender));
  }
  void CancelLayer(){
   if(overlay!=null){
