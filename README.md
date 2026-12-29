@@ -62,9 +62,24 @@ Use PowerShell from the extracted portable folder. The console and GUI share val
 .\rustdeck.com --help
 ```
 
-Write commands require an explicit `--apply`. Review the dry run first. Some audio changes also require interactive confirmation.
+Every command accepts the global `--json` (one structured envelope on stdout) and `--fa` (Persian catalog names, paths and error messages; Persian and Arabic-Indic digits are accepted in numeric input) flags:
 
-With `--json`, every command prints one envelope on stdout: `{"ok":bool,"code":int,"data":...,"error":null|string}`, where `code` is the exit code and `ok` means `code` is 0; parse errors use the same envelope (help and version stay plain text). Dry runs and applied runs share one `data` shape with `dryRun`, `applied`, `review`, `run`, `skipped` and `counts`. Exit codes: 0 success, 2 usage, 3 unavailable, 4 conflict or skipped review items, 5 partial/uncertain write or applied-with-skipped, 6 the side effect happened but writing the result to stdout failed (do not retry blindly).
+| Command | What it does |
+|---|---|
+| `controls` | List directly editable settings and input types without reading this computer |
+| `search <query>` | Search local English and Persian settings; never reads hardware |
+| `get <id> [--output <endpoint-id>]` | Read a live value by ID |
+| `outputs` | List connected audio outputs and their exact endpoint IDs |
+| `set <id> <value> [--output <endpoint-id>] [--dry-run\|--apply]` | Review one change; `true`/`false` for a switch, `page` for full-page scrolling |
+| `profile list` | List saved profiles and built-in templates |
+| `profile apply <name> [--map "output:1=<endpoint-id>"] [--dry-run\|--apply]` | Review a saved profile or built-in template; `--map` binds a portable output for this run |
+| `history` | List local runs, newest first |
+| `undo <run-id> [--dry-run\|--apply]` | Review restoring verified changes that are still safe to undo |
+| `open <route>` | Ask Windows to open a catalog route, for example `devices/mouse` |
+
+Write commands require an explicit `--apply` (`--dry-run` is the default review). Review the dry run first. Some audio changes also require interactive confirmation.
+
+With `--json`, every command prints one envelope on stdout: `{"ok":bool,"code":int,"data":...,"error":null|string}`, where `code` is the exit code and `ok` means `code` is 0; parse errors use the same envelope (help and version stay plain text). Dry runs and applied runs share one `data` shape with `dryRun`, `applied`, `review`, `run`, `skipped` and `counts`. Exit codes: 0 success, 1 general failure, 2 usage, 3 unavailable, 4 conflict or skipped review items, 5 partial/uncertain write or applied-with-skipped, 6 the side effect happened but writing the result to stdout failed (do not retry blindly).
 
 ### Data and removal
 

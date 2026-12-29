@@ -830,15 +830,7 @@ impl App {
         // without an argument creates a rule and has no index to check.
         let indexed = matches!(
             cmd,
-            "edit"
-                | "duplicate"
-                | "delete"
-                | "value"
-                | "mode"
-                | "remove"
-                | "test"
-                | "deleteRule"
-                | "toggle"
+            "edit" | "duplicate" | "value" | "mode" | "remove" | "test" | "deleteRule" | "toggle"
         ) || (cmd == "rule" && !arg.is_empty());
         let i = if indexed {
             self.stale_index(arg)?
@@ -847,7 +839,6 @@ impl App {
         };
         match cmd {
             "new" | "capture" | "saveDraft" | "edit" | "duplicate" => self.start_form(cmd, i)?,
-            "delete" => self.remove_profile(i)?,
             "name" => self.edit.name = val.to_owned(),
             "filter" => self.edit.filter = val.to_owned(),
             "cancel" => self.go("profiles"),

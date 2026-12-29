@@ -20,7 +20,7 @@ struct Options {
     /// Write one structured JSON value to stdout.
     #[arg(long, global = true)]
     json: bool,
-    /// Show Persian catalog names and paths.
+    /// Show Persian catalog names, paths and messages.
     #[arg(long, global = true)]
     fa: bool,
 }
@@ -149,6 +149,408 @@ fn provider_error(error: String) -> CliError {
     }
 }
 
+/// Persian (۰-۹) and Arabic-Indic (٠-٩) digits typed by the user mean the
+/// same numbers as ASCII digits, mirroring domain::normalize. Only digit
+/// characters are mapped; every other character keeps its strict meaning,
+/// so "۱٫۵" or "1 2" still fail to parse as a whole number.
+fn digits_to_ascii(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '۰'..='۹' => char::from(b'0' + (c as u32 - '۰' as u32) as u8),
+            '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
+            _ => c,
+        })
+        .collect()
+}
+
+fn parse_u32_input(text: &str) -> Option<u32> {
+    digits_to_ascii(text).parse().ok()
+}
+
+/// Pick the message language. Error-code prefixes ("2: ", "4: ", ...) are
+/// part of both texts so codes, exit statuses and the JSON envelope are
+/// identical in either language.
+fn tr<'a>(fa: bool, en: &'a str, fa_text: &'a str) -> &'a str {
+    if fa { fa_text } else { en }
+}
+
+/// Localize a message from an internal layer (domain, application,
+/// storage, Windows provider) at the CLI boundary. Known messages and
+/// known templates are translated with their code prefix and any
+/// interpolated id/value preserved; unknown provider or OS text is
+/// returned unchanged rather than given a fabricated translation.
+fn localize_message(message: &str) -> String {
+    const KNOWN: &[(&str, &str)] = &[
+        (
+            "2: A profile with this name already exists.",
+            "2: پروفایلی با این نام از قبل وجود دارد.",
+        ),
+        ("2: Bad value.", "2: مقدار نامعتبر است."),
+        (
+            "2: Duplicate setting and target.",
+            "2: تنظیم و مقصد تکراری است.",
+        ),
+        (
+            "2: Enter a valid profile name.",
+            "2: نام معتبری برای پروفایل وارد کنید.",
+        ),
+        ("2: Expected mute state", "2: وضعیت بی‌صدا مورد انتظار بود."),
+        ("2: Expected volume", "2: مقدار صدا مورد انتظار بود."),
+        (
+            "2: History entry does not exist.",
+            "2: این ورودی در تاریخچه وجود ندارد.",
+        ),
+        ("2: History is disabled.", "2: تاریخچه غیرفعال است."),
+        ("2: Invalid change label.", "2: برچسب تغییر نامعتبر است."),
+        (
+            "2: Invalid local data key.",
+            "2: کلید دادهٔ محلی نامعتبر است.",
+        ),
+        ("2: Invalid setting target.", "2: مقصد تنظیم نامعتبر است."),
+        (
+            "2: Local data value is too large.",
+            "2: مقدار دادهٔ محلی بیش از حد بزرگ است.",
+        ),
+        ("2: Nothing to apply.", "2: چیزی برای اعمال وجود ندارد."),
+        ("2: Profile does not exist.", "2: این پروفایل وجود ندارد."),
+        (
+            "2: Profile exceeds 256 KiB.",
+            "2: حجم پروفایل از 256 کیلوبایت بیشتر است.",
+        ),
+        (
+            "2: Profile has too many settings.",
+            "2: تعداد تنظیم‌های پروفایل بیش از حد زیاد است.",
+        ),
+        ("2: Rule changed.", "2: قاعده تغییر کرده است."),
+        (
+            "2: Select 0, 10, 30, or 100 runs.",
+            "2: یکی از مقادیر 0، 10، 30 یا 100 اجرا را انتخاب کنید.",
+        ),
+        (
+            "2: Setting data too large.",
+            "2: دادهٔ تنظیم بیش از حد بزرگ است.",
+        ),
+        ("2: Stale.", "2: داده قدیمی است."),
+        (
+            "2: Too many changes in one review.",
+            "2: تعداد تغییرها در یک بررسی بیش از حد زیاد است.",
+        ),
+        (
+            "2: Too many profiles.",
+            "2: تعداد پروفایل‌ها بیش از حد زیاد است.",
+        ),
+        (
+            "2: Unknown Windows settings page",
+            "2: صفحهٔ تنظیمات ویندوز شناخته‌شده نیست.",
+        ),
+        (
+            "2: Unknown information source",
+            "2: منبع اطلاعات شناخته‌شده نیست.",
+        ),
+        ("2: Unknown setting.", "2: تنظیم ناشناخته است."),
+        (
+            "2: Unsupported profile version.",
+            "2: نسخهٔ پروفایل پشتیبانی نمی‌شود.",
+        ),
+        (
+            "3: Adapter identity changed",
+            "3: هویت آداپتور تغییر کرده است.",
+        ),
+        ("3: Battery status unknown", "3: وضعیت باتری مشخص نیست."),
+        ("3: Build unavailable", "3: اطلاعات نسخه در دسترس نیست."),
+        (
+            "3: Cannot create the app data folder.",
+            "3: پوشهٔ دادهٔ برنامه ساخته نشد.",
+        ),
+        (
+            "3: Cannot create the writer lock.",
+            "3: قفل نویسنده ساخته نشد.",
+        ),
+        (
+            "3: Cannot open the profile file.",
+            "3: فایل پروفایل باز نشد.",
+        ),
+        (
+            "3: Cannot read the profile file.",
+            "3: فایل پروفایل خوانده نشد.",
+        ),
+        (
+            "3: Cannot save in this location.",
+            "3: ذخیره در این مکان ممکن نیست.",
+        ),
+        (
+            "3: Cannot save the local journal. Check disk space and permissions.",
+            "3: دفتر ثبت محلی ذخیره نشد. فضای دیسک و دسترسی‌ها را بررسی کنید.",
+        ),
+        (
+            "3: Could not finish writing this profile.",
+            "3: نوشتن این پروفایل کامل نشد.",
+        ),
+        (
+            "3: Could not save the profile file.",
+            "3: فایل پروفایل ذخیره نشد.",
+        ),
+        (
+            "3: Could not serialize local data.",
+            "3: دادهٔ محلی سریال‌سازی نشد.",
+        ),
+        (
+            "3: Could not serialize profile.",
+            "3: پروفایل سریال‌سازی نشد.",
+        ),
+        ("3: Could not verify write", "3: نوشتن تأیید نشد."),
+        (
+            "3: Damaged database. Restore a backup before applying changes.",
+            "3: پایگاه داده آسیب دیده است. پیش از اعمال تغییرها یک نسخهٔ پشتیبان را بازگردانید.",
+        ),
+        (
+            "3: Display configuration is changing. Refresh again.",
+            "3: پیکربندی نمایشگر در حال تغییر است. دوباره تازه‌سازی کنید.",
+        ),
+        (
+            "3: Empty local database statement.",
+            "3: دستور پایگاه دادهٔ محلی خالی است.",
+        ),
+        (
+            "3: Inconsistent audio reading.",
+            "3: خواندن صدا ناسازگار است.",
+        ),
+        (
+            "3: Inconsistent setting reading.",
+            "3: خواندن تنظیم ناسازگار است.",
+        ),
+        (
+            "3: Invalid database path.",
+            "3: مسیر پایگاه داده نامعتبر است.",
+        ),
+        ("3: Invalid history epoch.", "3: زمان تاریخچه نامعتبر است."),
+        (
+            "3: Invalid local data. Back up the data folder before restoring it.",
+            "3: دادهٔ محلی نامعتبر است. پیش از بازگردانی، از پوشهٔ داده نسخهٔ پشتیبان بگیرید.",
+        ),
+        (
+            "3: Invalid local database text.",
+            "3: متن پایگاه دادهٔ محلی نامعتبر است.",
+        ),
+        (
+            "3: Invalid retention policy.",
+            "3: سیاست نگهداری تاریخچه نامعتبر است.",
+        ),
+        (
+            "3: Invalid volume scalar returned by device",
+            "3: دستگاه مقدار نامعتبر برای صدا برگرداند.",
+        ),
+        (
+            "3: Local application data is unavailable.",
+            "3: دادهٔ محلی برنامه در دسترس نیست.",
+        ),
+        (
+            "3: Managed by your organization.",
+            "3: این مورد توسط سازمان شما مدیریت می‌شود.",
+        ),
+        ("3: Missing endpoint text", "3: متن نقطهٔ پایانی وجود ندارد."),
+        (
+            "3: Missing local database field.",
+            "3: فیلد پایگاه دادهٔ محلی وجود ندارد.",
+        ),
+        (
+            "3: Missing raw audio reading.",
+            "3: خواندن خام صدا وجود ندارد.",
+        ),
+        (
+            "3: Missing retention policy.",
+            "3: سیاست نگهداری تاریخچه وجود ندارد.",
+        ),
+        ("3: No active displays", "3: نمایشگر فعالی وجود ندارد."),
+        (
+            "3: Output disconnected. Reconnect it or select another output.",
+            "3: خروجی قطع شده است. آن را دوباره وصل کنید یا خروجی دیگری انتخاب کنید.",
+        ),
+        ("3: Output disconnected.", "3: خروجی قطع شده است."),
+        ("3: Power source unknown", "3: منبع تغذیه مشخص نیست."),
+        ("3: SQL too long.", "3: دستور SQL بیش از حد طولانی است."),
+        (
+            "3: Select a connected audio output",
+            "3: یک خروجی صدای متصل انتخاب کنید.",
+        ),
+        ("3: System time unavailable", "3: زمان سیستم در دسترس نیست."),
+        (
+            "3: Unable to read the saved rules. Back up the data folder before restoring it.",
+            "3: قواعد ذخیره‌شده خوانده نشد. پیش از بازگردانی، از پوشهٔ داده نسخهٔ پشتیبان بگیرید.",
+        ),
+        ("3: Unknown error.", "3: خطای ناشناخته."),
+        (
+            "3: Unrecognized database. Back up the data folder before restoring it.",
+            "3: پایگاه داده شناخته نشد. پیش از بازگردانی، از پوشهٔ داده نسخهٔ پشتیبان بگیرید.",
+        ),
+        (
+            "3: Unsupported database version. Open it with a compatible app version.",
+            "3: نسخهٔ پایگاه داده پشتیبانی نمی‌شود. آن را با نسخهٔ سازگار برنامه باز کنید.",
+        ),
+        (
+            "3: Windows directory unavailable",
+            "3: پوشهٔ ویندوز در دسترس نیست.",
+        ),
+        (
+            "4: Another copy is still initializing. Try again in a moment.",
+            "4: نسخهٔ دیگری هنوز در حال راه‌اندازی است. کمی بعد دوباره تلاش کنید.",
+        ),
+        (
+            "4: Another operation is in progress. Try again when it finishes.",
+            "4: عملیات دیگری در جریان است. پس از پایان آن دوباره تلاش کنید.",
+        ),
+        (
+            "4: Cannot verify volume before unmuting.",
+            "4: پیش از لغو بی‌صدا، مقدار صدا تأیید نشد.",
+        ),
+        ("4: Changed.", "4: مقدار تغییر کرده است."),
+        (
+            "4: Confirm replacement of the existing file.",
+            "4: جایگزینی فایل موجود را تأیید کنید.",
+        ),
+        (
+            "4: Confirm the volume increase or unmute separately.",
+            "4: افزایش صدا یا لغو بی‌صدا را جداگانه تأیید کنید.",
+        ),
+        (
+            "4: Local database is busy. Close other writers and try again.",
+            "4: پایگاه دادهٔ محلی مشغول است. نویسنده‌های دیگر را ببندید و دوباره تلاش کنید.",
+        ),
+        (
+            "4: Recover the interrupted operation first.",
+            "4: ابتدا عملیات قطع‌شده را بازیابی کنید.",
+        ),
+        (
+            "4: Review interrupted changes before changing history retention.",
+            "4: پیش از تغییر نگهداری تاریخچه، تغییرهای قطع‌شده را بررسی کنید.",
+        ),
+        (
+            "4: Review interrupted changes before clearing history.",
+            "4: پیش از پاک‌کردن تاریخچه، تغییرهای قطع‌شده را بررسی کنید.",
+        ),
+        (
+            "4: Review interrupted changes first.",
+            "4: ابتدا تغییرهای قطع‌شده را بررسی کنید.",
+        ),
+        (
+            "4: Rollback eligibility changed. Review again.",
+            "4: شرایط بازگردانی تغییر کرده است. دوباره بررسی کنید.",
+        ),
+        (
+            "4: Select and confirm a local audio output.",
+            "4: یک خروجی صدای محلی انتخاب و تأیید کنید.",
+        ),
+        (
+            "4: The observed target changed. Refresh and review again.",
+            "4: مقصد مشاهده‌شده تغییر کرده است. تازه‌سازی و دوباره بررسی کنید.",
+        ),
+        (
+            "4: This entry already describes a rollback.",
+            "4: این ورودی از قبل یک بازگردانی را شرح می‌دهد.",
+        ),
+        ("5: Could not verify write", "5: نوشتن تأیید نشد."),
+        // Skipped-item reasons from the application layer (no code prefix).
+        ("No confirmed change.", "تغییر تأییدشده‌ای وجود ندارد."),
+        ("Already restored.", "از قبل بازگردانده شده است."),
+        (
+            "Resolve the newer change first.",
+            "ابتدا تغییر جدیدتر را حل کنید.",
+        ),
+        ("Already at original value.", "از قبل روی مقدار اصلی است."),
+    ];
+    if let Some((_, fa_text)) = KNOWN.iter().find(|(en, _)| *en == message) {
+        return (*fa_text).to_owned();
+    }
+    // Known templates: translate the prose, keep ids/values/codes verbatim.
+    if let Some(id) = message
+        .strip_prefix("2: Invalid value for ")
+        .and_then(|rest| rest.strip_suffix('.'))
+    {
+        return format!("2: مقدار نامعتبر برای {id} است.");
+    }
+    if let Some(id) = message.strip_prefix("2: Expected boolean for ") {
+        return format!("2: برای {id} مقدار بولی مورد انتظار بود.");
+    }
+    if let Some(id) = message.strip_prefix("2: Expected unsigned DWORD for ") {
+        return format!("2: برای {id} مقدار DWORD بدون علامت مورد انتظار بود.");
+    }
+    if let Some(id) = message.strip_prefix("3: Unknown SPI action for ") {
+        return format!("3: اقدام SPI ناشناخته برای {id} است.");
+    }
+    if let Some(rest) = message.strip_prefix("2: Invalid history entry: ") {
+        let detail = match rest {
+            "missing id" => "شناسه وجود ندارد",
+            "label too long" => "برچسب بیش از حد طولانی است",
+            "too many items" => "تعداد موارد بیش از حد زیاد است",
+            "unknown status" => "وضعیت ناشناخته است",
+            "unknown item status" => "وضعیت مورد ناشناخته است",
+            "bad reading" => "خواندن نامعتبر است",
+            "bad target" => "مقصد نامعتبر است",
+            "bad requested value" => "مقدار درخواستی نامعتبر است",
+            "bad verified reading" => "خواندن تأییدشده نامعتبر است",
+            other => other,
+        };
+        return format!("2: ورودی تاریخچه نامعتبر است: {detail}");
+    }
+    if let Some(rest) = message.strip_prefix("4: ")
+        && let Some((id, tail)) = rest.split_once(" changed to ")
+        && let Some(value) = tail.strip_suffix(". Refresh and review again.")
+    {
+        return format!("4: مقدار {id} به {value} تغییر کرد. تازه‌سازی و دوباره بررسی کنید.");
+    }
+    if let Some(value) = message
+        .strip_prefix("Changed later. Kept ")
+        .and_then(|rest| rest.strip_suffix('.'))
+    {
+        return format!("بعداً تغییر کرده است. مقدار {value} نگه داشته شد.");
+    }
+    if let Some(rest) = message.strip_prefix("5: Recording failed after earlier changes. ") {
+        return format!(
+            "5: ثبت پس از تغییرهای قبلی ناموفق بود. {}",
+            localize_message(rest)
+        );
+    }
+    if let Some(rest) =
+        message.strip_prefix("5: Cannot commit the final outcome. Review interrupted operations. ")
+    {
+        return format!(
+            "5: نتیجهٔ نهایی ثبت نشد. عملیات قطع‌شده را بررسی کنید. {}",
+            localize_message(rest)
+        );
+    }
+    if let Some(rest) = message.strip_prefix("3: SQLite error ")
+        && let Some((code, _)) = rest.split_once(". Close the app")
+    {
+        return format!(
+            "3: خطای SQLite {code}. برنامه را ببندید، از پوشهٔ داده نسخهٔ پشتیبان بگیرید و نسخهٔ سالم شناخته‌شده را بازگردانید."
+        );
+    }
+    if let Some(rest) = message.strip_prefix("3: Windows Settings could not open (")
+        && let Some(code) = rest.strip_suffix(')')
+    {
+        return format!("3: تنظیمات ویندوز باز نشد ({code}).");
+    }
+    // Skipped rows are "setting.id: <reason>": localize the reason only.
+    if let Some((head, rest)) = message.split_once(": ")
+        && !head.contains(char::is_whitespace)
+    {
+        let localized = localize_message(rest);
+        if localized != rest {
+            return format!("{head}: {localized}");
+        }
+    }
+    message.to_owned()
+}
+
+/// Apply --fa to an error crossing the CLI boundary, preserving its typed
+/// exit code and any result data attached to it.
+fn localize_error(fa: bool, mut error: CliError) -> CliError {
+    if fa {
+        error.message = localize_message(&error.message);
+    }
+    error
+}
+
 type Result<T> = std::result::Result<T, CliError>;
 
 /// The one --json contract: every success and every error is a single
@@ -158,13 +560,19 @@ fn envelope(code: i32, data: Value, error: Option<String>) -> Value {
     json!({"ok": code == 0, "code": code, "data": data, "error": error})
 }
 
-fn warn_corrupt(engine: &Engine) {
+fn warn_corrupt(engine: &Engine, fa: bool) {
     if let Ok((profiles, runs)) = engine.corrupt_rows()
         && profiles + runs > 0
     {
-        eprintln!(
-            "Warning: {profiles} damaged profile(s) and {runs} damaged history entr(ies) were skipped, not deleted."
-        );
+        if fa {
+            eprintln!(
+                "هشدار: {profiles} پروفایل آسیب‌دیده و {runs} ورودی تاریخچهٔ آسیب‌دیده نادیده گرفته شد، نه حذف."
+            );
+        } else {
+            eprintln!(
+                "Warning: {profiles} damaged profile(s) and {runs} damaged history entr(ies) were skipped, not deleted."
+            );
+        }
     }
 }
 
@@ -174,7 +582,9 @@ fn warn_corrupt(engine: &Engine) {
 /// switch it would never validate as.
 fn input_for(id: &str) -> Option<Value> {
     if id == "mouse.lines" {
-        Some(json!({"type":"integer_or_page","min":0,"max":u32::MAX-1}))
+        // Same 0..=100 cap domain::validate enforces; advertising a wider
+        // range would offer values set then rejects.
+        Some(json!({"type":"integer_or_page","min":0,"max":100}))
     } else if let Some((min, max)) = domain::numeric_bounds(id) {
         Some(json!({"type":"integer","min":min,"max":max}))
     } else if domain::is_boolean(id) {
@@ -198,18 +608,21 @@ fn control_catalog(fa: bool) -> Vec<Value> {
         .collect()
 }
 
-fn setting_value(id: &str, text: &str) -> Result<Value> {
+fn setting_value(id: &str, text: &str, fa: bool) -> Result<Value> {
     let value = match (id, text) {
         ("mouse.lines", "page") => json!({"mode":"page"}),
         ("mouse.lines", num) => {
-            json!({"mode":"lines","count":num.parse::<u32>().map_err(|_|CliError::from("2: Enter a nonnegative line count or page."))?})
+            json!({"mode":"lines","count":parse_u32_input(num).ok_or_else(||CliError::from(tr(fa, "2: Enter a nonnegative line count or page.", "2: تعداد خط نامنفی یا page وارد کنید.")))?})
         }
         (_, "true" | "on") => json!(true),
         (_, "false" | "off") => json!(false),
-        (_, num) => json!(
-            num.parse::<u32>()
-                .map_err(|_| CliError::from("2: Enter a whole number or true/false."))?
-        ),
+        (_, num) => json!(parse_u32_input(num).ok_or_else(|| {
+            CliError::from(tr(
+                fa,
+                "2: Enter a whole number or true/false.",
+                "2: یک عدد صحیح یا true/false وارد کنید.",
+            ))
+        })?),
     };
     domain::validate(id, &value)?;
     Ok(value)
@@ -223,31 +636,63 @@ fn list_outputs(outputs: &[Output]) -> Value {
             .collect(),
     )
 }
-fn target(id: &str, requested: Option<&str>, outputs: &[Output]) -> Result<String> {
+fn target(id: &str, requested: Option<&str>, outputs: &[Output], fa: bool) -> Result<String> {
     if !id.starts_with("audio.") {
         if requested.is_some() {
-            return Err("2: --output only applies to audio.".into());
+            return Err(tr(
+                fa,
+                "2: --output only applies to audio.",
+                "2: گزینهٔ --output فقط برای صدا کاربرد دارد.",
+            )
+            .into());
         }
         return Ok("user".into());
     }
+    // Endpoint ids are opaque, but a user retyping one with Persian or
+    // Arabic-Indic digits means the same id.
+    let requested = requested.map(digits_to_ascii);
     outputs
         .iter()
-        .find(|o| requested.map_or(o.default, |s| s == o.id))
+        .find(|o| requested.as_deref().map_or(o.default, |s| s == o.id))
         .map(|o| o.id.clone())
-        .ok_or_else(|| "3: Output unavailable. Use outputs to list connected endpoints.".into())
+        .ok_or_else(|| {
+            CliError::from(tr(
+                fa,
+                "3: Output unavailable. Use outputs to list connected endpoints.",
+                "3: خروجی در دسترس نیست. برای فهرست نقاط پایانی متصل از outputs استفاده کنید.",
+            ))
+        })
 }
 
-fn resolve(settings: &mut [Setting], outputs: &[Output], mappings: &[String]) -> Result<bool> {
+fn resolve(
+    settings: &mut [Setting],
+    outputs: &[Output],
+    mappings: &[String],
+    fa: bool,
+) -> Result<bool> {
     let mut ids = std::collections::BTreeMap::new();
     for spec in mappings {
         let Some((reference, id)) = spec.split_once('=') else {
-            return Err("2: Supply a mapping such as output:1=DEVICE_ID.".into());
+            return Err(tr(
+                fa,
+                "2: Supply a mapping such as output:1=DEVICE_ID.",
+                "2: نگاشتی مانند output:1=DEVICE_ID ارائه کنید.",
+            )
+            .into());
         };
-        if !domain::is_portable(reference)
+        // "output:۱" is the same reference as "output:1"; canonicalizing
+        // first also makes output:1 and output:۱ duplicates of each other.
+        let reference = digits_to_ascii(reference);
+        if !domain::is_portable(&reference)
             || !settings.iter().any(|s| s.target == reference)
-            || ids.insert(reference, id).is_some()
+            || ids.insert(reference, digits_to_ascii(id)).is_some()
         {
-            return Err("2: Duplicate or unknown output reference.".into());
+            return Err(tr(
+                fa,
+                "2: Duplicate or unknown output reference.",
+                "2: ارجاع خروجی تکراری یا ناشناخته است.",
+            )
+            .into());
         }
     }
     let mut mapped = false;
@@ -262,26 +707,45 @@ fn resolve(settings: &mut [Setting], outputs: &[Output], mappings: &[String]) ->
                 mapped = true;
             }
             if reference != "output:1" && !ids.contains_key(reference) {
-                return Err(format!("4: Map {reference} with --map before applying.").into());
+                return Err(if fa {
+                    format!("4: پیش از اعمال، {reference} را با --map نگاشت کنید.")
+                } else {
+                    format!("4: Map {reference} with --map before applying.")
+                }
+                .into());
             }
-            ids.get(reference).copied()
+            ids.get(reference).map(String::as_str)
         } else {
             Some(reference)
         };
-        let output = target(&s.id, wanted, outputs)?;
+        let output = target(&s.id, wanted, outputs, fa)?;
         if let Some(other) = used.insert(output.clone(), reference.to_owned())
             && other != reference
         {
-            return Err("4: Each profile output must map to a distinct device.".into());
+            return Err(tr(
+                fa,
+                "4: Each profile output must map to a distinct device.",
+                "4: هر خروجی پروفایل باید به دستگاهی متفاوت نگاشت شود.",
+            )
+            .into());
         }
         s.target = output;
     }
     Ok(mapped)
 }
 
-fn drafts(provider: &mut dyn SettingsProvider, settings: Vec<Setting>) -> Result<Vec<DraftChange>> {
+fn drafts(
+    provider: &mut dyn SettingsProvider,
+    settings: Vec<Setting>,
+    fa: bool,
+) -> Result<Vec<DraftChange>> {
     if settings.is_empty() {
-        return Err("2: Empty profiles cannot be applied.".into());
+        return Err(tr(
+            fa,
+            "2: Empty profiles cannot be applied.",
+            "2: پروفایل خالی قابل اعمال نیست.",
+        )
+        .into());
     }
     let mut changes = Vec::new();
     for Setting { id, target, value } in settings {
@@ -326,14 +790,24 @@ impl Review<'_> {
             "requiresConfirmation":self.mapping||retention==0||self.changes.iter().any(domain::needs_confirmation)})
     }
 }
-fn confirm(prompt: &str, preview: &Value) -> Result<()> {
+fn confirm(prompt: &str, preview: &Value, fa: bool) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Err(format!("4: Confirmation required in an interactive console. {prompt}").into());
+        return Err(if fa {
+            format!("4: تأیید در کنسول تعاملی لازم است. {prompt}")
+        } else {
+            format!("4: Confirmation required in an interactive console. {prompt}")
+        }
+        .into());
     }
     let mut stderr = io::stderr().lock();
     writeln!(
         stderr,
-        "{preview:#}\n{prompt}\nType YES to continue or press Enter to cancel."
+        "{preview:#}\n{prompt}\n{}",
+        tr(
+            fa,
+            "Type YES to continue or press Enter to cancel.",
+            "برای ادامه YES بنویسید یا برای لغو Enter بزنید."
+        )
     )
     .map_err(|e| CliError::from(e.to_string()))?;
     stderr.flush().map_err(|e| CliError::from(e.to_string()))?;
@@ -344,7 +818,12 @@ fn confirm(prompt: &str, preview: &Value) -> Result<()> {
     if answer.trim() == "YES" {
         Ok(())
     } else {
-        Err("4: Cancelled. No changes written.".into())
+        Err(tr(
+            fa,
+            "4: Cancelled. No changes written.",
+            "4: لغو شد. هیچ تغییری نوشته نشد.",
+        )
+        .into())
     }
 }
 
@@ -389,9 +868,10 @@ fn show_after_side_effect(
     data: Value,
     error: Option<String>,
     done: &str,
+    fa: bool,
 ) -> Result<()> {
     let mut stream = io::stdout().lock();
-    show_after_side_effect_to(&mut stream, as_json, code, data, error, done)
+    show_after_side_effect_to(&mut stream, as_json, code, data, error, done, fa)
 }
 
 fn show_after_side_effect_to<W: Write>(
@@ -401,15 +881,23 @@ fn show_after_side_effect_to<W: Write>(
     data: Value,
     error: Option<String>,
     done: &str,
+    fa: bool,
 ) -> Result<()> {
     let written = write_output(stream, as_json, code, &data, error.as_deref());
     written.map_err(|e| {
         CliError::with_data(
             6,
-            format!(
-                "6: {done}, but writing the result to stdout failed: {e}. \
-                 The side effect already happened; do not retry blindly."
-            ),
+            if fa {
+                format!(
+                    "6: {done}، اما نوشتن نتیجه در stdout ناموفق بود: {e}. \
+                     اثر جانبی از قبل رخ داده است؛ بدون بررسی دوباره تلاش نکنید."
+                )
+            } else {
+                format!(
+                    "6: {done}, but writing the result to stdout failed: {e}. \
+                     The side effect already happened; do not retry blindly."
+                )
+            },
             data,
         )
     })
@@ -418,10 +906,18 @@ fn show_after_side_effect_to<W: Write>(
 fn execute(
     engine: &mut Engine,
     p: &mut WindowsProvider,
-    review: Review<'_>,
+    mut review: Review<'_>,
     mode: Mode,
     as_json: bool,
+    fa: bool,
 ) -> Result<i32> {
+    if fa {
+        review.skipped = review
+            .skipped
+            .iter()
+            .map(|row| localize_message(row))
+            .collect();
+    }
     let outputs = if review
         .changes
         .iter()
@@ -436,10 +932,17 @@ fn execute(
     if !mode.apply || review.changes.is_empty() {
         let code = skipped_exit_code(&review.skipped);
         let error = (code != 0).then(|| {
-            format!(
-                "4: {} requested item(s) were skipped; see the skipped list.",
-                review.skipped.len()
-            )
+            if fa {
+                format!(
+                    "4: {} مورد درخواستی نادیده گرفته شد؛ فهرست موارد نادیده‌گرفته‌شده را ببینید.",
+                    review.skipped.len()
+                )
+            } else {
+                format!(
+                    "4: {} requested item(s) were skipped; see the skipped list.",
+                    review.skipped.len()
+                )
+            }
         });
         let data = review_data(
             !mode.apply,
@@ -454,16 +957,28 @@ fn execute(
     }
     let mut warnings = Vec::new();
     if review.mapping {
-        warnings.push("Confirm the mapped output devices shown above.")
+        warnings.push(tr(
+            fa,
+            "Confirm the mapped output devices shown above.",
+            "دستگاه‌های خروجی نگاشت‌شدهٔ بالا را تأیید کنید.",
+        ))
     }
     if retention == 0 {
-        warnings.push("History is off. This command cannot be undone after exit.")
+        warnings.push(tr(
+            fa,
+            "History is off. This command cannot be undone after exit.",
+            "تاریخچه خاموش است. این فرمان پس از خروج قابل بازگردانی نیست.",
+        ))
     }
     if review.changes.iter().any(domain::needs_confirmation) {
-        warnings.push("Volume will increase or an output will be unmuted.")
+        warnings.push(tr(
+            fa,
+            "Volume will increase or an output will be unmuted.",
+            "صدا افزایش می‌یابد یا خروجی از بی‌صدا خارج می‌شود.",
+        ))
     }
     if !warnings.is_empty() {
-        confirm(&warnings.join("\n"), &preview)?
+        confirm(&warnings.join("\n"), &preview, fa)?
     }
     let run = engine.apply(
         p,
@@ -475,7 +990,7 @@ fn execute(
     )?;
     let outcome = AppliedOutcome::of(&run);
     let code = outcome.exit_code(&review.skipped);
-    let error = outcome.error_message(&review.skipped);
+    let error = outcome.error_message(&review.skipped, fa);
     let data = review_data(
         false,
         true,
@@ -489,7 +1004,12 @@ fn execute(
         code,
         data,
         error,
-        "The apply completed and its run was recorded",
+        tr(
+            fa,
+            "The apply completed and its run was recorded",
+            "اعمال کامل شد و اجرای آن ثبت شد",
+        ),
+        fa,
     )?;
     Ok(code)
 }
@@ -544,16 +1064,44 @@ impl AppliedOutcome {
         }
     }
 
-    fn error_message(self, skipped: &[String]) -> Option<String> {
+    fn error_message(self, skipped: &[String], fa: bool) -> Option<String> {
         match self {
             Self::Verified if skipped.is_empty() => None,
-            Self::Verified => Some(format!(
-                "5: Applied, but {} requested item(s) were skipped.",
-                skipped.len()
-            )),
-            Self::Partial => Some("5: Only part of the requested changes were verified.".into()),
-            Self::Uncertain => Some("5: The result of a change could not be verified.".into()),
-            Self::Failed => Some("3: No change was verified; the apply failed.".into()),
+            Self::Verified => Some(if fa {
+                format!(
+                    "5: اعمال شد، اما {} مورد درخواستی نادیده گرفته شد.",
+                    skipped.len()
+                )
+            } else {
+                format!(
+                    "5: Applied, but {} requested item(s) were skipped.",
+                    skipped.len()
+                )
+            }),
+            Self::Partial => Some(
+                tr(
+                    fa,
+                    "5: Only part of the requested changes were verified.",
+                    "5: فقط بخشی از تغییرهای درخواستی تأیید شد.",
+                )
+                .into(),
+            ),
+            Self::Uncertain => Some(
+                tr(
+                    fa,
+                    "5: The result of a change could not be verified.",
+                    "5: نتیجهٔ یک تغییر تأیید نشد.",
+                )
+                .into(),
+            ),
+            Self::Failed => Some(
+                tr(
+                    fa,
+                    "3: No change was verified; the apply failed.",
+                    "3: هیچ تغییری تأیید نشد؛ اعمال ناموفق بود.",
+                )
+                .into(),
+            ),
         }
     }
 }
@@ -610,14 +1158,15 @@ fn profile_list(profiles: &[Profile], fa: bool) -> Value {
 fn daily_work(
     provider: &mut dyn SettingsProvider,
     devices: std::result::Result<Vec<Output>, String>,
+    fa: bool,
 ) -> (Vec<Setting>, Vec<String>) {
     let mut rows = Vec::new();
     let mut skipped = Vec::new();
     for e in catalog::entries().iter().filter(|e| e.kind == "direct") {
         let resolved = match &devices {
             Err(err) if e.id.starts_with("audio.") => Err(err.clone()),
-            Ok(devices) => target(e.id, None, devices).map_err(|e| e.message),
-            Err(_) => target(e.id, None, &[]).map_err(|e| e.message),
+            Ok(devices) => target(e.id, None, devices, fa).map_err(|e| e.message),
+            Err(_) => target(e.id, None, &[], fa).map_err(|e| e.message),
         };
         match resolved.and_then(|t| provider.read(e.id, &t).map(|v| (t, v))) {
             Ok((target, value)) => rows.push(Setting {
@@ -632,13 +1181,13 @@ fn daily_work(
 }
 
 /// Returns the profile plus any settings skipped while building it.
-fn template(name: &str, p: &mut WindowsProvider) -> Result<(Profile, Vec<String>)> {
+fn template(name: &str, p: &mut WindowsProvider, fa: bool) -> Result<(Profile, Vec<String>)> {
     let key = domain::normalize(name);
     let Some(index) = TEMPLATES
         .iter()
         .position(|(en, fa)| domain::normalize(en) == key || domain::normalize(fa) == key)
     else {
-        return Err("2: Unknown profile.".into());
+        return Err(tr(fa, "2: Unknown profile.", "2: پروفایل ناشناخته است.").into());
     };
     let entry = |id: &str, value: Value| Setting {
         id: id.into(),
@@ -668,7 +1217,7 @@ fn template(name: &str, p: &mut WindowsProvider) -> Result<(Profile, Vec<String>
         ),
         _ => {
             let devices = p.outputs();
-            daily_work(p, devices)
+            daily_work(p, devices, fa)
         }
     };
     Ok((
@@ -680,7 +1229,14 @@ fn template(name: &str, p: &mut WindowsProvider) -> Result<(Profile, Vec<String>
     ))
 }
 
-fn dispatch(
+/// Every error leaving dispatch crosses this boundary, so internal-layer
+/// messages are localized here even when they propagated with `?`.
+fn dispatch(options: Options) -> Result<i32> {
+    let fa = options.fa;
+    dispatch_inner(options).map_err(|error| localize_error(fa, error))
+}
+
+fn dispatch_inner(
     Options {
         cmd,
         json: as_json,
@@ -731,11 +1287,19 @@ fn dispatch(
         }
         Command::Open { route } => {
             let entry = catalog::link_for_route(&route).ok_or_else(|| {
-                CliError::from("2: Unknown Windows page. Use a route returned by search.")
+                CliError::from(tr(
+                    fa,
+                    "2: Unknown Windows page. Use a route returned by search.",
+                    "2: صفحهٔ ویندوز ناشناخته است. از مسیری استفاده کنید که جست‌وجو برگردانده است.",
+                ))
             })?;
-            let suffix = entry
-                .suffix
-                .ok_or_else(|| CliError::from("2: Page has no Windows link."))?;
+            let suffix = entry.suffix.ok_or_else(|| {
+                CliError::from(tr(
+                    fa,
+                    "2: Page has no Windows link.",
+                    "2: این صفحه پیوند ویندوز ندارد.",
+                ))
+            })?;
             deck_windows::launch(suffix).map_err(provider_error)?;
             // The launch already happened; a stdout failure from here is
             // code 6 with the result attached, not a plain output error.
@@ -744,7 +1308,12 @@ fn dispatch(
                 0,
                 json!({"requestAccepted":true,"route":route,"manualPath":entry.path(fa)}),
                 None,
-                "Windows Settings was asked to open the page",
+                tr(
+                    fa,
+                    "Windows Settings was asked to open the page",
+                    "از تنظیمات ویندوز خواسته شد صفحه را باز کند",
+                ),
+                fa,
             )?;
         }
         Command::Outputs => show(
@@ -757,7 +1326,9 @@ fn dispatch(
             ),
         )?,
         Command::Get { id, output } => {
-            let entry = catalog::find(&id).ok_or_else(|| CliError::from("2: Unknown setting."))?;
+            let entry = catalog::find(&id).ok_or_else(|| {
+                CliError::from(tr(fa, "2: Unknown setting.", "2: تنظیم ناشناخته است."))
+            })?;
             let mut p = WindowsProvider::new().map_err(provider_error)?;
             if entry.kind == "info" && output.is_none() {
                 let key = id.trim_start_matches("info.");
@@ -769,23 +1340,28 @@ fn dispatch(
                 } else {
                     Vec::new()
                 };
-                let target = target(&id, output.as_deref(), &devices)?;
+                let target = target(&id, output.as_deref(), &devices, fa)?;
                 let v = p.read(&id, &target).map_err(provider_error)?;
                 show(as_json, json!(v))?;
             } else {
-                return Err("2: Select a readable setting.".into());
+                return Err(tr(
+                    fa,
+                    "2: Select a readable setting.",
+                    "2: یک تنظیم قابل خواندن انتخاب کنید.",
+                )
+                .into());
             }
         }
         Command::History => {
             let engine = Engine::open()?;
-            warn_corrupt(&engine);
+            warn_corrupt(&engine, fa);
             show(as_json, json!(engine.history()?))?
         }
         Command::Profile {
             command: ProfileCommand::List,
         } => {
             let engine = Engine::open()?;
-            warn_corrupt(&engine);
+            warn_corrupt(&engine, fa);
             let profiles = engine.profiles()?;
             show(as_json, profile_list(&profiles, fa))?;
         }
@@ -795,21 +1371,22 @@ fn dispatch(
             output,
             mode,
         } => {
-            let value = setting_value(&id, &value)?;
+            let value = setting_value(&id, &value, fa)?;
             let mut p = WindowsProvider::new().map_err(provider_error)?;
             let devices = if id.starts_with("audio.") {
                 p.outputs().map_err(provider_error)?
             } else {
                 Vec::new()
             };
-            let target = target(&id, output.as_deref(), &devices)?;
-            let plan = drafts(&mut p, vec![Setting { id, target, value }])?;
+            let target = target(&id, output.as_deref(), &devices, fa)?;
+            let plan = drafts(&mut p, vec![Setting { id, target, value }], fa)?;
             return execute(
                 &mut Engine::open()?,
                 &mut p,
                 Review::new(plan),
                 mode,
                 as_json,
+                fa,
             );
         }
         Command::Profile {
@@ -828,20 +1405,20 @@ fn dispatch(
                 .find(|p| domain::normalize(&p.name) == domain::normalize(&name))
             {
                 Some(saved) => (saved, Vec::new()),
-                None => template(&name, &mut p)?,
+                None => template(&name, &mut p, fa)?,
             };
             let devices = if profile.settings.iter().any(|s| s.id.starts_with("audio.")) {
                 p.outputs().map_err(provider_error)?
             } else {
                 Vec::new()
             };
-            let mapped = resolve(&mut profile.settings, &devices, &mappings)?;
+            let mapped = resolve(&mut profile.settings, &devices, &mappings, fa)?;
             // A template that could read nothing still reports its skipped
             // settings through the review instead of a bare empty-profile error.
             let changes = if profile.settings.is_empty() && !skipped.is_empty() {
                 Vec::new()
             } else {
-                drafts(&mut p, profile.settings)?
+                drafts(&mut p, profile.settings, fa)?
             };
             let mut review = Review::new(changes);
             review.skipped = skipped;
@@ -851,16 +1428,19 @@ fn dispatch(
                     .changes
                     .iter()
                     .any(|change| change.before.id.starts_with("audio."));
-            return execute(&mut engine, &mut p, review, mode, as_json);
+            return execute(&mut engine, &mut p, review, mode, as_json, fa);
         }
         Command::Undo { run_id, mode } => {
+            // Run ids are UUIDs; digits retyped in Persian or
+            // Arabic-Indic form still name the same run.
+            let run_id = digits_to_ascii(&run_id);
             let mut p = WindowsProvider::new().map_err(provider_error)?;
             let mut engine = Engine::open()?;
             let (changes, skipped) = engine.undo_plan(&mut p, &run_id)?;
             let mut review = Review::new(changes);
             review.undo = Some(&run_id);
             review.skipped = skipped;
-            return execute(&mut engine, &mut p, review, mode, as_json);
+            return execute(&mut engine, &mut p, review, mode, as_json, fa);
         }
     }
     Ok(0)
@@ -870,11 +1450,22 @@ fn dispatch(
 /// error can still honor the envelope contract. Scanning stops at the
 /// "--" separator: a "--json" after it is a positional value, not a flag.
 fn argv_requests_json(args: &[String]) -> bool {
+    argv_has_flag(args, "--json")
+}
+
+/// Whether argv asks for Persian messages, detected before parsing so a
+/// parse error can still be introduced in Persian. Clap's own detail
+/// (and --help/--version text) stays as clap renders it.
+fn argv_requests_fa(args: &[String]) -> bool {
+    argv_has_flag(args, "--fa")
+}
+
+fn argv_has_flag(args: &[String], flag: &str) -> bool {
     for arg in args.iter().skip(1) {
         if arg == "--" {
             break;
         }
-        if arg == "--json" || arg.starts_with("--json=") {
+        if arg == flag || arg.starts_with(&format!("{flag}=")) {
             return true;
         }
     }
@@ -894,10 +1485,15 @@ fn parse_error_envelope(args: &[String], error: &clap::Error) -> Option<Value> {
     {
         return None;
     }
+    let detail = error.to_string().trim_end().to_owned();
     Some(envelope(
         2,
         Value::Null,
-        Some(error.to_string().trim_end().to_owned()),
+        Some(if argv_requests_fa(args) {
+            format!("2: ورودی نامعتبر است.\n{detail}")
+        } else {
+            detail
+        }),
     ))
 }
 
@@ -914,6 +1510,14 @@ pub fn run() -> i32 {
                 return 2;
             }
             let code = e.exit_code();
+            if argv_requests_fa(&args)
+                && !matches!(
+                    e.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                )
+            {
+                let _ = writeln!(io::stderr(), "2: ورودی نامعتبر است.");
+            }
             let _ = e.print();
             return code;
         }
@@ -998,11 +1602,14 @@ mod tests {
             let input = &row["input"];
             if input["type"] == "boolean" {
                 for value in ["true", "false"] {
-                    assert!(setting_value(id, value).is_ok(), "{id}");
+                    assert!(setting_value(id, value, false).is_ok(), "{id}");
                 }
             } else {
                 for bound in ["min", "max"] {
-                    assert!(setting_value(id, &input[bound].to_string()).is_ok(), "{id}");
+                    assert!(
+                        setting_value(id, &input[bound].to_string(), false).is_ok(),
+                        "{id}"
+                    );
                 }
             }
         }
@@ -1010,11 +1617,11 @@ mod tests {
     #[test]
     fn strict_input() {
         assert_eq!(
-            setting_value("mouse.lines", "page").unwrap(),
+            setting_value("mouse.lines", "page", false).unwrap(),
             json!({"mode":"page"})
         );
         assert_eq!(
-            setting_value("mouse.lines", "0").unwrap(),
+            setting_value("mouse.lines", "0", false).unwrap(),
             json!({"mode":"lines","count":0})
         );
         for (id, value) in [
@@ -1025,7 +1632,7 @@ mod tests {
             ("unknown", "1"),
             ("mouse.lines", "4294967295"),
         ] {
-            assert!(setting_value(id, value).is_err())
+            assert!(setting_value(id, value, false).is_err())
         }
         assert_eq!(CliError::from("4: Confirm").code, 4);
         assert_eq!(CliError::from("Failed").code, 1);
@@ -1052,7 +1659,7 @@ mod tests {
             target: "output:1".into(),
             value: json!(32),
         }];
-        assert!(resolve(&mut settings, &outputs, &["output:1=A".into()]).unwrap());
+        assert!(resolve(&mut settings, &outputs, &["output:1=A".into()], false).unwrap());
         assert_eq!(settings[0].target, "A");
         // A bare output:1 with no explicit --map resolves to the current
         // default output and does not count as mapped.
@@ -1061,11 +1668,11 @@ mod tests {
             target: "output:1".into(),
             value: json!(32),
         }];
-        assert!(!resolve(&mut unmapped, &outputs, &[]).unwrap());
+        assert!(!resolve(&mut unmapped, &outputs, &[], false).unwrap());
         assert_eq!(unmapped[0].target, "B");
-        assert!(resolve(&mut settings, &outputs[1..], &[]).is_err());
-        assert_eq!(target("audio.volume", None, &outputs).unwrap(), "B");
-        assert!(target("audio.volume", None, &[]).is_err());
+        assert!(resolve(&mut settings, &outputs[1..], &[], false).is_err());
+        assert_eq!(target("audio.volume", None, &outputs, false).unwrap(), "B");
+        assert!(target("audio.volume", None, &[], false).is_err());
     }
     fn run_with(status: &str, error: Option<&str>) -> Run {
         Run {
@@ -1155,6 +1762,7 @@ mod tests {
                 unreadable: "mouse.speed",
             },
             Ok(outputs),
+            false,
         );
         assert_eq!(skipped, ["mouse.speed: 3: Cannot read this setting."]);
         assert_eq!(rows.len() + skipped.len(), direct);
@@ -1169,6 +1777,7 @@ mod tests {
         let (rows, skipped) = daily_work(
             &mut FakeProvider { unreadable: "" },
             Err("3: Audio unavailable.".into()),
+            false,
         );
         let audio = catalog::entries()
             .iter()
@@ -1372,6 +1981,7 @@ mod tests {
             data.clone(),
             None,
             "The apply completed and its run was recorded",
+            false,
         )
         .unwrap_err();
         assert_eq!(error.code, 6);
@@ -1393,15 +2003,164 @@ mod tests {
             open.clone(),
             None,
             "Windows Settings was asked to open the page",
+            false,
         )
         .unwrap_err();
         assert_eq!(error.code, 6);
         assert_eq!(error.data, open);
         // A working writer is unaffected.
         let mut buffer = Vec::new();
-        show_after_side_effect_to(&mut buffer, true, 0, data, None, "Done.").unwrap();
+        show_after_side_effect_to(&mut buffer, true, 0, data, None, "Done.", false).unwrap();
         let parsed: Value = serde_json::from_slice(&buffer).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["data"]["run"]["id"], "run-1");
+    }
+
+    #[test]
+    fn persian_and_arabic_indic_digits_parse_as_numbers() {
+        // Set values: Persian ۰-۹ and Arabic-Indic ٠-٩, mixed with ASCII.
+        assert_eq!(
+            setting_value("mouse.speed", "۱۲", false).unwrap(),
+            json!(12)
+        );
+        assert_eq!(
+            setting_value("mouse.speed", "١٢", false).unwrap(),
+            json!(12)
+        );
+        assert_eq!(
+            setting_value("audio.volume", "۵0", true).unwrap(),
+            json!(50)
+        );
+        // Line counts.
+        assert_eq!(
+            setting_value("mouse.lines", "۳", false).unwrap(),
+            json!({"mode":"lines","count":3})
+        );
+        assert_eq!(
+            setting_value("mouse.lines", "٣", true).unwrap(),
+            json!({"mode":"lines","count":3})
+        );
+        // Out-of-range and non-numeric input still fail in either script.
+        assert!(setting_value("audio.volume", "۱۰۱", false).is_err());
+        assert!(setting_value("mouse.speed", "۱٫۵", false).is_err());
+        assert!(setting_value("mouse.lines", "٤٢٩٤٩٦٧٢٩٥", false).is_err());
+        // Map references: output:۱ is output:1, and the two spellings
+        // duplicate each other instead of mapping twice.
+        let outputs = [
+            Output {
+                id: "A".into(),
+                name: "Same".into(),
+                default: false,
+            },
+            Output {
+                id: "B".into(),
+                name: "Same".into(),
+                default: true,
+            },
+        ];
+        let mut settings = [Setting {
+            id: "audio.volume".into(),
+            target: "output:1".into(),
+            value: json!(32),
+        }];
+        assert!(resolve(&mut settings, &outputs, &["output:۱=A".into()], false).unwrap());
+        assert_eq!(settings[0].target, "A");
+        let mut settings = [Setting {
+            id: "audio.volume".into(),
+            target: "output:1".into(),
+            value: json!(32),
+        }];
+        assert!(
+            resolve(
+                &mut settings,
+                &outputs,
+                &["output:1=A".into(), "output:١=B".into()],
+                false
+            )
+            .is_err()
+        );
+        // Endpoint ids and run ids retyped with Persian digits.
+        let digit_output = [Output {
+            id: "dev-2".into(),
+            name: "Speakers".into(),
+            default: true,
+        }];
+        assert_eq!(
+            target("audio.volume", Some("dev-۲"), &digit_output, false).unwrap(),
+            "dev-2"
+        );
+        assert_eq!(digits_to_ascii("a۱b٢c3"), "a1b2c3");
+    }
+    #[test]
+    fn fa_errors_are_persian_with_same_code_and_envelope() {
+        // CLI-generated error, both languages, same typed code.
+        let en = setting_value("mouse.speed", "x", false).unwrap_err();
+        let fa = setting_value("mouse.speed", "x", true).unwrap_err();
+        assert_eq!(en.code, 2);
+        assert_eq!(fa.code, en.code);
+        assert!(fa.message.starts_with("2: "), "{}", fa.message);
+        assert!(
+            fa.message
+                .chars()
+                .any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)),
+            "{}",
+            fa.message
+        );
+        // The envelope shape is unchanged; only the error text differs.
+        let envelope = envelope(fa.code, fa.data.clone(), Some(fa.message.clone()));
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["code"], 2);
+        assert!(envelope["data"].is_null());
+        assert_eq!(envelope["error"], fa.message);
+        assert_eq!(envelope.as_object().unwrap().len(), 4);
+        // Dispatch-level: --fa localizes, exit code stays 2.
+        let cli = Options::try_parse_from(["rustdeck", "--fa", "open", "cmd.exe"]).unwrap();
+        let error = dispatch(cli).unwrap_err();
+        assert_eq!(error.code, 2);
+        assert!(error.message.contains("ناشناخته"), "{}", error.message);
+        // Internal-layer messages localize at the boundary, prefix and
+        // interpolated id preserved; unknown provider text is untouched.
+        assert_eq!(
+            localize_message("2: Invalid value for mouse.speed."),
+            "2: مقدار نامعتبر برای mouse.speed است."
+        );
+        assert_eq!(
+            localize_message("2: History entry does not exist."),
+            "2: این ورودی در تاریخچه وجود ندارد."
+        );
+        assert_eq!(
+            localize_message("mouse.speed: Changed later. Kept 12."),
+            "mouse.speed: بعداً تغییر کرده است. مقدار 12 نگه داشته شد."
+        );
+        assert_eq!(
+            localize_message("3: Some provider detail 0x80070005"),
+            "3: Some provider detail 0x80070005"
+        );
+        // Applied-outcome and confirmation-adjacent messages.
+        let skipped = vec!["x".to_owned()];
+        assert!(
+            AppliedOutcome::Partial
+                .error_message(&skipped, true)
+                .unwrap()
+                .starts_with("5: فقط")
+        );
+        assert!(
+            AppliedOutcome::Failed
+                .error_message(&[], true)
+                .unwrap()
+                .starts_with("3: هیچ")
+        );
+        // Parse errors under --fa --json keep the envelope and code 2,
+        // with a Persian lead line and clap's detail preserved.
+        let args: Vec<String> = ["rustdeck", "--fa", "--json", "bogus"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let error = Options::try_parse_from(&args).unwrap_err();
+        let envelope = parse_error_envelope(&args, &error).unwrap();
+        assert_eq!(envelope["code"], 2);
+        let text = envelope["error"].as_str().unwrap();
+        assert!(text.starts_with("2: ورودی نامعتبر است."), "{text}");
+        assert!(text.contains("bogus"), "{text}");
     }
 }

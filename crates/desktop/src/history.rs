@@ -87,7 +87,10 @@ fn choice(action: &str, title: String, value: usize, options: Vec<String>) -> Va
 }
 
 fn copy(title: String, text: &str) -> Value {
-    let mut button = btn("hist:copy", title);
+    // The host intercepts the `copy` field and copies without dispatching,
+    // so the button carries no action: an empty action is not mutating and
+    // never reaches `history_action`.
+    let mut button = btn("", title);
     button["copy"] = json!(text);
     button
 }
@@ -550,7 +553,6 @@ impl App {
                 )
             }
             "hide" => self.hist.preview = None,
-            "copy" => {}
             "save" => {
                 let text = self
                     .hist
@@ -653,5 +655,152 @@ mod tests {
         assert!(!f.matches(&run, DAY * 8));
         f.source = 1;
         assert!(!f.matches(&run, DAY * 6));
+    }
+
+    /// Action contract: every rendered `hist:`/`ed:` verb has a handler and
+    /// every handler verb is rendered somewhere, so a dead action (rendered
+    /// but unhandled, or handled but never rendered) cannot come back.
+    #[test]
+    fn hist_and_ed_actions_match_their_handlers() {
+        use std::collections::BTreeSet;
+
+        // The copy button is handled entirely by the host, which intercepts
+        // the `copy` field; it must not carry a dispatched action.
+        let button = copy("Copy".into(), "payload");
+        assert_eq!(button["a"], "");
+        assert_eq!(button["copy"], "payload");
+
+        fn production(source: &str) -> &str {
+            // Drop test modules so this test's own literals are not scanned.
+            source.split("#[cfg(test)]").next().unwrap_or(source)
+        }
+
+        fn rendered(sources: &[&str], namespace: &str) -> BTreeSet<String> {
+            // Only literals in action position count: a row id such as
+            // `row("hist:tools", ...)` is not an action.
+            const ACTION_CONTEXTS: [&str; 8] = [
+                "btn(",
+                "btn(format!(",
+                "self.action(",
+                "input(",
+                "choice(",
+                "toggle(",
+                "\"a\":",
+                "Spec(",
+            ];
+            let needle = format!("\"{namespace}:");
+            let mut verbs = BTreeSet::new();
+            for source in sources {
+                let mut rest = *source;
+                while let Some(pos) = rest.find(&needle) {
+                    let (before, after) = rest.split_at(pos);
+                    let after = &after[needle.len()..];
+                    let verb: String = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric())
+                        .collect();
+                    let mut tail: Vec<char> = before.chars().rev().take(64).collect();
+                    tail.reverse();
+                    let tail: String = tail.into_iter().filter(|c| !c.is_whitespace()).collect();
+                    if !verb.is_empty() && ACTION_CONTEXTS.iter().any(|ctx| tail.ends_with(ctx)) {
+                        verbs.insert(verb);
+                    }
+                    rest = after;
+                }
+            }
+            verbs
+        }
+
+        fn handled(source: &str, start: &str, end: Option<&str>) -> BTreeSet<String> {
+            let body = source
+                .split(start)
+                .nth(1)
+                .unwrap_or_else(|| panic!("handler {start} not found"));
+            let body = match end {
+                Some(end) => body.split(end).next().unwrap_or(body),
+                None => body,
+            };
+            let mut verbs = BTreeSet::new();
+            for line in body.lines() {
+                let line = line.trim();
+                // Match-arm alternatives before `=>`, plus the bare
+                // alternatives of the indexed-action list in `editor`.
+                let bare = line.strip_prefix("| ").unwrap_or(line);
+                let segment =
+                    if line.contains("=>") && (line.starts_with('"') || line.starts_with("| \"")) {
+                        line.split("=>").next().unwrap_or(line)
+                    } else if bare.len() > 2
+                        && bare.starts_with('"')
+                        && bare.ends_with('"')
+                        && bare[1..bare.len() - 1]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric())
+                    {
+                        line
+                    } else {
+                        continue;
+                    };
+                for token in segment.split('"').skip(1).step_by(2) {
+                    if token
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphabetic)
+                        && token.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
+                        verbs.insert(token.to_owned());
+                    }
+                }
+            }
+            verbs
+        }
+
+        let history = production(include_str!("history.rs"));
+        let edit = production(include_str!("edit.rs"));
+        let pages = production(include_str!("pages.rs"));
+        // `ed:saveDraft` is rendered by the host overlay, not by Rust.
+        let overlays = include_str!("../view/Overlays.cs");
+        let sources = [history, edit, pages, overlays];
+
+        // The dead actions must not reappear in any rendered position,
+        // including ones the context scan above does not recognise. The
+        // closing quote/colon keeps `ed:deleteRule` from matching.
+        for dead in [
+            concat!("\"hist", ":copy\""),
+            concat!("\"hist", ":copy:"),
+            concat!("\"ed", ":delete\""),
+            concat!("\"ed", ":delete:"),
+        ] {
+            for source in sources {
+                assert!(!source.contains(dead), "dead action {dead} rendered again");
+            }
+        }
+
+        let rendered_hist = rendered(&sources, "hist");
+        let handled_hist = handled(
+            history,
+            "pub fn history_action",
+            Some("/// Preserve diagnostic"),
+        );
+        let rendered_ed = rendered(&sources, "ed");
+        let mut handled_ed = handled(edit, "fn rule_action", Some("pub fn editor("));
+        handled_ed.extend(handled(edit, "pub fn editor(", None));
+
+        assert!(!rendered_hist.contains("copy") && !handled_hist.contains("copy"));
+        assert!(!rendered_ed.contains("delete") && !handled_ed.contains("delete"));
+        // Guard against a vacuous scan.
+        assert!(
+            rendered_hist.contains("retry")
+                && rendered_ed.contains("deleteRule")
+                && rendered_ed.contains("saveDraft"),
+            "scan missed known actions: {rendered_hist:?} {rendered_ed:?}"
+        );
+        assert_eq!(
+            rendered_hist, handled_hist,
+            "rendered and handled hist: actions differ"
+        );
+        assert_eq!(
+            rendered_ed, handled_ed,
+            "rendered and handled ed: actions differ"
+        );
     }
 }

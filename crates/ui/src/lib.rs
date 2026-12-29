@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 pub const TOKENS: &str = include_str!("../../../assets/tokens.json");
 pub mod look;
+pub mod theme;
 
 const TOP_LEVEL: [&str; 7] = [
     "light", "dark", "black", "space", "radius", "timingMs", "geometry",

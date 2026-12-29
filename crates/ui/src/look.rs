@@ -307,6 +307,37 @@ mod tests {
         assert!(snapshot(sample()).is_ok());
     }
     #[test]
+    fn sample_palette_matches_dark_tokens() {
+        // The sample mirrors the dark design tokens; pin that mapping so
+        // a palette change in tokens.json cannot leave this fixture (and
+        // the contrast checks built on it) testing stale colors.
+        let tokens = crate::tokens().unwrap();
+        let dark = &tokens["dark"];
+        let colors = &sample()["colors"];
+        for (field, role) in [
+            ("window", "frame"),
+            ("sidebar", "pane"),
+            ("content", "pane"),
+            ("card", "group"),
+            ("text", "ink"),
+            ("text_secondary", "muted"),
+            ("text_tertiary", "quiet"),
+            ("border", "line"),
+            ("divider", "line"),
+            ("accent", "accent"),
+            ("accent_text", "onAccent"),
+            ("pressed", "pressed"),
+            ("selection", "selected"),
+            ("danger", "error"),
+        ] {
+            assert_eq!(colors[field], dark[role], "{field} vs dark.{role}");
+        }
+        // Hover keeps an alpha-last value; its RGB is the hover token.
+        let hover = colors["hover"].as_str().unwrap();
+        assert_eq!(&hover[..7], dark["hover"].as_str().unwrap());
+        assert_eq!(sample()["accent"], dark["accent"]);
+    }
+    #[test]
     fn empty_or_whitespace_font_is_rejected() {
         for font in ["", "   ", "\t \n"] {
             let mut v = sample();
