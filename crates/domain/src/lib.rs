@@ -1,0 +1,367 @@
+//! Pure models and policies shared by desktop, console, and the platform adapter.
+#![forbid(unsafe_code)]
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    pub id: String,
+    pub target: String,
+    pub value: Value,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub name: String,
+    pub settings: Vec<Setting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservedValue {
+    pub id: String,
+    pub target: String,
+    pub value: Value,
+    pub raw: Value,
+    /// Observation time, milliseconds since the Unix epoch.
+    pub time: u64,
+}
+impl ObservedValue {
+    pub fn same_key(&self, other: &Self) -> bool {
+        self.id == other.id && self.target == other.target
+    }
+
+    /// The timestamp is metadata. Never use rounded display values for conflict checks.
+    pub fn unchanged(&self, other: &Self) -> bool {
+        self.same_key(other) && self.raw == other.raw && self.value == other.value
+    }
+    pub fn check(&self, id: &str, target: &str) -> Result<(), String> {
+        if self.id != id || self.target != target {
+            return Err("4: The observed target changed. Refresh and review again.".into());
+        }
+        validate(id, &self.value)?;
+        if id == "audio.volume" {
+            if !self.raw.is_f64() || !self.raw.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)) {
+                return Err("3: Missing raw audio reading.".into());
+            }
+        } else if self.raw != self.value {
+            return Err("3: Inconsistent setting reading.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftChange {
+    pub before: ObservedValue,
+    pub value: Value,
+}
+impl DraftChange {
+    pub fn is_noop(&self) -> bool {
+        if self.before.id == "audio.volume" && self.value.is_f64() {
+            self.value == self.before.raw
+        } else {
+            self.value == self.before.value
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub time: u64,
+    pub source: String,
+    pub profile: Option<String>,
+    pub undo_of: Option<String>,
+    pub items: Vec<RunItem>,
+    pub status: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunItem {
+    pub before: ObservedValue,
+    pub requested: Value,
+    pub verified: Option<ObservedValue>,
+    pub status: String,
+    pub error: Option<String>,
+}
+impl Run {
+    pub fn finish(&mut self) {
+        let count = self
+            .items
+            .iter()
+            .filter(|item| item.status == "verified")
+            .count();
+        self.status = if count > 0 && count == self.items.len() {
+            "verified"
+        } else if count > 0 {
+            "partial"
+        } else if self.items.iter().any(|i| i.status == "uncertain") {
+            "uncertain"
+        } else {
+            "failed"
+        }
+        .into();
+    }
+}
+
+pub trait SettingsProvider {
+    fn read(&mut self, id: &str, target: &str) -> Result<ObservedValue, String>;
+    fn write(&mut self, id: &str, target: &str, value: &Value) -> Result<(), String>;
+    fn validate(&mut self, id: &str, _target: &str, value: &Value) -> Result<(), String> {
+        validate_write(id, value)
+    }
+    /// Providers may use documented device-specific quantization for volume.
+    fn verified(&mut self, observed: &ObservedValue, requested: &Value) -> bool {
+        observed.value == *requested
+            || (observed.id == "audio.volume" && requested.is_f64() && observed.raw == *requested)
+    }
+}
+
+/// Portable volumes are integral percentages. Floating point scalars are confined to undo.
+pub fn validate(id: &str, value: &Value) -> Result<(), String> {
+    let number = |min, max| value.as_u64().is_some_and(|n| (min..=max).contains(&n));
+    let good = match id {
+        "mouse.speed" => number(1, 20),
+        "mouse.chars" => number(0, u32::MAX as u64),
+        "mouse.lines" => {
+            value
+                .as_object()
+                .is_some_and(|map| match map.get("mode").and_then(Value::as_str) {
+                    Some("page") => map.len() == 1,
+                    Some("lines") => {
+                        map.len() == 2
+                            && map
+                                .get("count")
+                                .and_then(Value::as_u64)
+                                .is_some_and(|v| v < u32::MAX as u64)
+                    }
+                    _ => false,
+                })
+        }
+        "audio.volume" => number(0, 100),
+        "audio.mute" | "mouse.hideTyping" | "mouse.locate" | "keyboard.cues" => value.is_boolean(),
+        "keyboard.delay" => number(0, 3),
+        "keyboard.rate" => number(0, 31),
+        _ => return Err("2: Unknown setting.".into()),
+    };
+    if good {
+        Ok(())
+    } else {
+        Err(format!("2: Invalid value for {id}."))
+    }
+}
+
+pub fn validate_write(id: &str, value: &Value) -> Result<(), String> {
+    if id == "audio.volume"
+        && value.is_f64()
+        && value.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x))
+    {
+        return Ok(());
+    }
+    validate(id, value)
+}
+
+pub fn display_value(id: &str, value: &Value) -> Value {
+    if id == "audio.volume" && value.is_f64() {
+        json!((value.as_f64().unwrap_or_default() * 100.0).round() as u32)
+    } else {
+        value.clone()
+    }
+}
+
+pub fn needs_confirmation(change: &DraftChange) -> bool {
+    match change.before.id.as_str() {
+        "audio.mute" => change.value == false && change.before.value != false,
+        "audio.volume" => change.value.as_f64().is_some_and(|x| {
+            let scalar = if change.value.is_f64() { x } else { x / 100.0 };
+            scalar > change.before.raw.as_f64().unwrap_or_default()
+        }),
+        _ => false,
+    }
+}
+
+/// Sort key ensures mute, then volume, then unmute on every endpoint.
+pub fn order(change: &DraftChange) -> (u8, &str, &str) {
+    let priority = match change.before.id.as_str() {
+        "audio.mute" if change.value == true => 0,
+        "audio.volume" => 1,
+        "audio.mute" => 3,
+        _ => 2,
+    };
+    (priority, &change.before.id, &change.before.target)
+}
+
+pub fn normalize(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'ك' => 'ک',
+            'ي' | 'ى' => 'ی',
+            '\u{200c}' | '\u{200d}' => ' ',
+            '۰'..='۹' => char::from(b'0' + (c as u32 - '۰' as u32) as u8),
+            '٠'..='٩' => char::from(b'0' + (c as u32 - '٠' as u32) as u8),
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn is_portable(target: &str) -> bool {
+    target
+        .strip_prefix("output:")
+        .is_some_and(|s| s.parse::<u32>().is_ok_and(|n| n > 0 && n.to_string() == s))
+}
+
+pub fn validate_target(id: &str, target: &str, portable_only: bool) -> Result<(), String> {
+    if id.starts_with("audio.") {
+        if is_portable(target)
+            || (!portable_only
+                && !target.trim().is_empty()
+                && target != "user"
+                && !target.starts_with("output:")
+                && !target.chars().any(char::is_control))
+        {
+            return Ok(());
+        }
+    } else if target == "user" {
+        return Ok(());
+    }
+    Err("2: Invalid setting target.".into())
+}
+
+pub fn validate_profile(profile: &Profile, portable_only: bool) -> Result<(), String> {
+    if profile.name.chars().any(char::is_control) || normalize(&profile.name).is_empty() {
+        return Err("2: Enter a valid profile name.".into());
+    }
+    let mut keys = BTreeSet::new();
+    for setting in &profile.settings {
+        validate(&setting.id, &setting.value)?;
+        validate_target(&setting.id, &setting.target, portable_only)?;
+        if !keys.insert((&setting.id, &setting.target)) {
+            return Err("2: Duplicate setting and target.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Preserve the original baseline even when a profile replaces a proposed value.
+pub fn merge_drafts(
+    current: &[DraftChange],
+    additions: &[DraftChange],
+    use_new: bool,
+) -> Vec<DraftChange> {
+    let mut result = current.to_vec();
+    for add in additions {
+        if let Some(i) = result.iter().position(|x| x.before.same_key(&add.before)) {
+            if !use_new {
+                continue;
+            }
+            result[i].value = add.value.clone();
+            if result[i].is_noop() {
+                result.remove(i);
+            }
+        } else if !add.is_noop() {
+            result.push(add.clone());
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_domains_and_special_scroll_values() {
+        for (id, lo, hi) in [
+            ("mouse.speed", 1, 20),
+            ("keyboard.delay", 0, 3),
+            ("keyboard.rate", 0, 31),
+            ("audio.volume", 0, 100),
+            ("mouse.chars", 0, u32::MAX as i64),
+        ] {
+            for n in [lo, hi] {
+                assert!(validate(id, &json!(n)).is_ok())
+            }
+            for n in [
+                json!(lo - 1),
+                json!(hi + 1),
+                json!(0.0),
+                json!(false),
+                json!("3"),
+            ] {
+                assert!(validate(id, &n).is_err())
+            }
+        }
+        for id in [
+            "keyboard.cues",
+            "mouse.locate",
+            "mouse.hideTyping",
+            "audio.mute",
+        ] {
+            assert!(validate(id, &json!(true)).is_ok());
+            assert!(validate(id, &json!(0)).is_err());
+        }
+        for value in [
+            json!({"mode":"lines","count":0}),
+            json!({"mode":"lines","count":4294967294u32}),
+            json!({"mode":"page"}),
+        ] {
+            assert!(validate("mouse.lines", &value).is_ok())
+        }
+        for value in [
+            json!({"mode":"lines","count":4294967295u32}),
+            json!({"mode":"page","count":0}),
+            json!({"mode":"lines","count":-1}),
+            json!({"mode":"lines","count":5,"exec":"bad"}),
+        ] {
+            assert!(validate("mouse.lines", &value).is_err())
+        }
+        assert!(validate_write("audio.volume", &json!(0.5)).is_ok());
+        assert!(validate("audio.volume", &json!(0.5)).is_err());
+        assert!(validate_write("audio.volume", &json!(1.3)).is_err());
+    }
+    #[test]
+    fn normalized_names_and_target_ids() {
+        assert_eq!(normalize("  كي‌برد   ١۲3 "), normalize("کی برد 123"));
+        assert_eq!(normalize(" PRESENTATION "), "presentation");
+        for bad in [
+            "output:0",
+            "output:01",
+            "output:+1",
+            "output:A",
+            "user",
+            "C:/",
+        ] {
+            assert!(!is_portable(bad))
+        }
+        assert!(is_portable("output:12"));
+    }
+    #[test]
+    fn merge_keeps_baseline_and_removes_noop() {
+        let before = ObservedValue {
+            id: "mouse.speed".into(),
+            target: "user".into(),
+            value: json!(10),
+            raw: json!(10),
+            time: 1,
+        };
+        let current = [DraftChange {
+            before: before.clone(),
+            value: json!(7),
+        }];
+        let mut next = DraftChange {
+            before,
+            value: json!(4),
+        };
+        next.before.time = 3;
+        assert_eq!(merge_drafts(&current, &[next.clone()], false), current);
+        let merged = merge_drafts(&current, &[next.clone()], true);
+        assert_eq!(merged[0].before.time, 1);
+        assert_eq!(merged[0].value, 4);
+        next.value = json!(10);
+        assert!(merge_drafts(&current, &[next], true).is_empty());
+    }
+}
